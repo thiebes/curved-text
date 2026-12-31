@@ -47,6 +47,9 @@ needs_latex = pytest.mark.skipif(
     shutil.which("latex") is None or shutil.which("kpsewhich") is None,
     reason="usetex needs a LaTeX installation")
 
+needs_shaping = pytest.mark.skipif(
+    not _core._LAYOUT_TAKES_FEATURES, reason="needs matplotlib 3.11")
+
 # TeX's ten special characters, plus the three that the default OT1 encoding
 # typesets as other glyphs ("<" as an inverted "!"). Listed here, not read from
 # the escape table, so a special character missing from the table makes the
@@ -1161,6 +1164,125 @@ def test_plain_glyphs_are_kerned_as_matplotlib_lays_out_text(family, pair,
     if family == "DejaVu Sans":  # kerned by every supported matplotlib
         assert ours - ours_ref < -1.0
     assert ours - ours_ref == pytest.approx(matplotlibs - matplotlibs_ref, abs=0.01)
+
+
+@needs_shaping
+@pytest.mark.parametrize("family, pair, feature", [
+    ("DejaVu Sans", "AV", "-kern"),
+    ("DejaVu Sans", "Ta", "salt"),
+    (["STIXSizeOneSym", "DejaVu Sans"], "AV", "-kern"),
+])
+def test_plain_pair_kern_follows_fontfeatures(family, pair, feature):
+    # In DejaVu Sans the stylistic alternate for "a" has no kern with "T".
+    # Draw the ordinary pair first so its cached kern must not be reused.
+    def kern(features):
+        fig, ct = _flat_label(pair, fontsize=30, fontfamily=family,
+                              fontfeatures=features)
+        first = ct._kerns_px(fig.canvas.get_renderer())[0]
+        plt.close(fig)
+        return first
+
+    assert kern(None) < -1.0
+    assert kern([feature]) == 0.0
+
+
+@needs_shaping
+@pytest.mark.parametrize("char, kwargs", [
+    ("a", {"fontfeatures": ["salt"]}),
+    ("б", {"language": "sr"}),
+])
+def test_plain_outline_follows_fontfeatures_and_language(char, kwargs):
+    # DejaVu Sans ships both a stylistic alternate and a Serbian form.
+    fig, ct = _flat_label(char, fontfamily="DejaVu Sans", **kwargs)
+    glyph, = ct._segments
+    verts, codes = _text_to_path.get_text_path(
+        glyph.get_fontproperties(), char, features=glyph.get_fontfeatures(),
+        language=glyph.get_language())
+    actual, actual_codes = glyph._outline_units()
+    expected = np.asarray(verts) * _layout_units(_text_to_path)
+    np.testing.assert_array_equal(actual, expected)
+    np.testing.assert_array_equal(actual_codes, codes)
+    glyph.set_fontfeatures(None)
+    glyph.set_language(None)
+    _draw(fig)
+    assert not np.array_equal(glyph._outline_units()[0], actual)
+    plt.close(fig)
+
+
+@needs_shaping
+@pytest.mark.parametrize("char, family, kwargs", [
+    ("J", "DejaVu Sans", {"fontfeatures": ["salt"]}),
+    ("J", ["STIXSizeOneSym", "DejaVu Sans"], {"fontfeatures": ["salt"]}),
+    ("г", "DejaVu Serif", {"fontstyle": "italic", "language": "sr"}),
+])
+def test_plain_advance_follows_fontfeatures_and_language(char, family, kwargs):
+    # The alternate J is wider and the Serbian italic letter narrower.
+    # Compare the distance between two copies with the whole pair's layout.
+    fig, ct = _flat_label(char * 2, fontsize=30, fontfamily=family, **kwargs)
+    renderer = fig.canvas.get_renderer()
+    first, second = ct._segments
+    prop = first.get_fontproperties().copy()
+    if isinstance(family, list):
+        prop.set_family(family[-1])  # STIXSizeOneSym has no J.
+    font = font_manager.get_font(font_manager.findfont(prop))
+    font.set_size(_text_to_path.FONT_SCALE, _text_to_path.DPI)
+    glyphs = _text_to_path.get_glyphs_with_font(
+        font, char * 2, features=ct.get_fontfeatures(), language=ct.get_language())[0]
+    distance = _place_of(ct, second).s_left - _place_of(ct, first).s_left
+    expected = (glyphs[1][1] - glyphs[0][1]) * _px_per_unit(renderer, 30)
+    assert distance == pytest.approx(expected, abs=0.01)
+    if char == "J":
+        assert (_path(ct, first, renderer).get_extents().x1
+                < _path(ct, second, renderer).get_extents().x0)
+    plt.close(fig)
+
+
+@needs_shaping
+@pytest.mark.parametrize("text, language, expected", [
+    ("aб", [("en", 0, 1), ("sr", 1, 2)], ["sr"]),
+    ("aб", [("sr", 1, 2)], ["sr"]),
+    ("бб", [("sr", 0, 1)], ["sr", None]),
+    ("бб", [("sr", 0, 2), ("ru", 1, 2)], ["sr", "ru"]),
+    ("a$x$б", [("sr", 4, 5)], ["sr"]),
+    (r"\$б", [("sr", 1, 2)], ["sr"]),
+])
+def test_language_ranges_choose_the_glyph_at_each_position(text, language, expected):
+    fig, ct = _flat_label(text, fontfamily="DejaVu Sans", language=language)
+    glyphs = [seg for seg in ct._segments if seg.get_text() == "б"]
+    assert len(glyphs) == len(expected)
+    for glyph, lang in zip(glyphs, expected):
+        verts, _ = _text_to_path.get_text_path(
+            glyph.get_fontproperties(), "б", language=lang)
+        np.testing.assert_array_equal(glyph._outline_units()[0], verts)
+    plt.close(fig)
+
+
+@needs_shaping
+@pytest.mark.parametrize("text, language, kerned", [
+    ("XAV", [("sr", 0, 1)], True),
+    ("XAV", [("en", 0, 1), ("sr", 1, 3)], True),
+    ("AV", [("sr", 0, 1), ("en", 1, 2)], False),
+    ("AV", [("sr", 0, 1), ("sr", 1, 2)], True),
+    ("AV", [("en", 0, 1), ("EN", 1, 2)], True),
+])
+def test_language_ranges_split_kerning_only_at_a_change(text, language, kerned):
+    fig, ct = _flat_label(text, fontsize=30, fontfamily="DejaVu Sans",
+                          language=language)
+    kern = ct._kerns_px(fig.canvas.get_renderer())[-2]
+    if kerned:
+        assert kern < -1.0
+    else:
+        assert kern == 0.0
+    plt.close(fig)
+
+
+@needs_shaping
+def test_bad_language_range_leaves_no_label():
+    fig, ax = plt.subplots()
+    with pytest.raises(ValueError, match="language"):
+        curved_text(ax, [0, 1], [0, 0], "AV", language=[("sr", 1, 3)])
+    assert not ax.texts
+    plt.close(fig)
 
 
 @pytest.mark.parametrize("text, kwargs", [

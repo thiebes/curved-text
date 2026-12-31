@@ -189,6 +189,8 @@ All code lives in `src/curved_text/_core.py`.
   - `_outline_units()` returns the segment's outline `(vertices, codes)` in
     1/100-em units, baseline at `v = 0`, memoized per text, font properties, and
     usetex setting. It calls the subclass's `_build_outline` on a cache miss.
+    From matplotlib 3.11 the plain glyph layout and its cache key also use
+    `fontfeatures` and `language`, since either can select another glyph.
     `_PlainGlyph` reads the outline from `TextToPath.get_text_path`, or under
     usetex from its run (see the LaTeX section), whose cache it then uses;
     `_MathRun` from `TextToPath.get_glyphs_mathtext` (or `get_glyphs_tex` under
@@ -215,6 +217,11 @@ All code lives in `src/curved_text/_core.py`.
   segments and returns a `_Placement`, and its `draw` draws the casing and then
   each segment at its place. The list is named `_segments`, since elements are
   characters and runs alike.
+  A `language` range counts characters across these runs, including math
+  delimiters and counting an escaped dollar sign in plain text once. Each
+  plain glyph takes the last language assigned at its position. A pair that
+  spans a boundary passes both languages at their positions in the pair, so
+  matplotlib decides where a language change breaks kerning.
 - Units: the container keeps its own copy of the curve as the caller gave it
   (floats pass through conversion as they are, so converting the caller's
   array would share it) and converts it with the axes' unit converters in
@@ -338,6 +345,16 @@ plain `x`, an exponent extends the run upward without moving its body, and
 
 ## Kerning
 
+From matplotlib 3.11, a feature or a language can select a glyph with a
+different advance. The renderer measures text without those settings.
+`_shaped_advance_units` therefore compares the character's unhinted advance
+with and without them through `FT2Font.set_text` and `get_width_height`, at
+the outline scale. If they differ, the shaped advance gives the glyph's
+width. Otherwise the renderer's original rounding stands. The result is
+cached per font file, character, features and language. For a list of font
+families, the first available face with the character supplies its advance
+and kern. Two characters in different faces take no kern.
+
 Each plain character is its own segment, so matplotlib never lays two of them
 out together and never applies the kern between them. Kerning is the
 adjustment of the space between particular pairs of characters. `_kerns_px`
@@ -367,8 +384,10 @@ How the kern is isolated depends on the version:
   characters such as the soft hyphen, and rounds advances to 1/64 pixel. Each
   of these would read as a kern under the remainder rule; the soft hyphen alone
   pulled the next glyph back over the previous one. The kern is therefore the
-  difference between the pair laid out with and without the `kern` feature,
-  which cancels everything else exactly.
+  difference between the requested layout and the same layout with `-kern`
+  appended to the features. Both layouts keep the label's language and other
+  features, which can change the glyphs in the pair. Both settings also key
+  the kern cache. A pair with kerning already disabled gives zero.
 
 Three cases take no kern: a pair the layout does not set as two glyphs (an
 `fi` ligature), a pair whose font lacks either character, and right-to-left

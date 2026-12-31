@@ -1238,6 +1238,93 @@ def test_plain_advance_follows_fontfeatures_and_language(char, family, kwargs):
 
 
 @needs_shaping
+def test_fallback_search_is_reused_until_a_family_alias_changes(caplog):
+    with mpl.rc_context({"font.sans-serif": ["DejaVu Sans"]}):
+        fig, ct = _flat_label("AV", fontsize=30,
+                              fontfamily=["MissingFace", "sans-serif"])
+        renderer = fig.canvas.get_renderer()
+        assert ct._kerns_px(renderer)[0] < -1.0
+        caplog.clear()
+        ct.get_window_extent(renderer)
+        assert "MissingFace" not in caplog.text
+        mpl.rcParams["font.sans-serif"] = ["DejaVu Sans Mono"]
+        assert ct._kerns_px(renderer)[0] == 0.0
+        plt.close(fig)
+
+
+@pytest.fixture
+def decomposing_family(monkeypatch, tmp_path):
+    """A first face that builds accented letters from several glyphs."""
+    from fontTools.feaLib.builder import addOpenTypeFeaturesFromString
+    from fontTools.ttLib import TTFont
+
+    path = tmp_path / "decomposing.ttf"
+    with TTFont(font_manager.findfont("DejaVu Sans")) as font:
+        for table in font["cmap"].tables:
+            for char in "ΎÀŴ":
+                table.cmap.pop(ord(char), None)
+        for tag in ("GSUB", "GPOS", "kern"):
+            if tag in font:
+                del font[tag]
+        for name in font["name"].names:
+            if name.nameID == 6:  # Glyph identities include the PostScript name.
+                name.string = "DecomposingSans".encode(name.getEncoding())
+        # Only TV kerns. In the pair AV the A is replaced by a T.
+        addOpenTypeFeaturesFromString(font, """
+            feature calt { sub A' V by T; } calt;
+            feature kern { pos T V -200; } kern;
+        """)
+        font.save(path)
+
+    manager = font_manager.fontManager
+    entry = font_manager.FontEntry(fname=str(path), name="Decomposing Sans",
+                                   size="scalable")
+    # Include the temporary font even in a run restricted to bundled fonts.
+    monkeypatch.delenv("MPL_IGNORE_SYSTEM_FONTS", raising=False)
+    monkeypatch.setattr(manager, "ttflist", [*manager.ttflist, entry])
+    yield [entry.name, "DejaVu Sans"]
+    manager._findfont_cached.cache_clear()
+    font_manager._get_font.cache_clear()  # Release the temporary file on Windows.
+    _core._fallback_paths.cache_clear()
+
+
+@needs_shaping
+def test_decomposed_advance_preserves_renderer_rounding(decomposing_family):
+    # Only the second face has a wider alternate for this character. The
+    # first face supplies both outlines by composing an upsilon and an accent.
+    def width(family, features):
+        fig, ct = _flat_label("Ύ", fontsize=30, fontfamily=family,
+                              fontfeatures=features)
+        glyph, = ct._segments
+        result = glyph._size_px(fig.canvas.get_renderer())[0]
+        plt.close(fig)
+        return result
+
+    reverse = decomposing_family[::-1]
+    assert width(reverse, ["aalt"]) != width(reverse, None)
+    assert width(decomposing_family, ["aalt"]) == width(decomposing_family, None)
+
+
+@needs_shaping
+@pytest.mark.parametrize("pair", ["ÀŴ", "AV"])
+def test_pair_kern_requires_the_individually_drawn_glyphs(decomposing_family, pair):
+    def kern(text, family):
+        fig, ct = _flat_label(text, fontsize=30, fontfamily=family)
+        result = ct._kerns_px(fig.canvas.get_renderer())[0]
+        plt.close(fig)
+        return result
+
+    if pair == "ÀŴ":
+        # The second face kerns the two precomposed letters. The first
+        # resolves both by decomposition, so its layout has four glyphs.
+        assert kern(pair, decomposing_family[::-1]) < -1.0
+    else:
+        # Even two glyphs can differ from those drawn separately.
+        assert kern("TV", decomposing_family) < -1.0
+    assert kern(pair, decomposing_family) == 0.0
+
+
+@needs_shaping
 @pytest.mark.parametrize("text, language, expected", [
     ("aб", [("en", 0, 1), ("sr", 1, 2)], ["sr"]),
     ("aб", [("sr", 1, 2)], ["sr"]),

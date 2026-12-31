@@ -9,6 +9,7 @@ import inspect
 import itertools
 import math
 import numbers
+import os
 import re
 import unicodedata
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
@@ -425,23 +426,47 @@ def _valign_datum(valign: str, lines: _FontLines) -> float:
     return (lines.ascender + lines.descender) / 2.0  # "center"
 
 
-def _glyph_font(prop: font_manager.FontProperties, char: str) -> str:
-    """The font file supplying this character, in family fallback order."""
-    if _LAYOUT_TAKES_FEATURES and len(prop.get_family()) > 1 and not prop.get_file():
-        for family in prop.get_family():
-            candidate = prop.copy()
-            candidate.set_family(family)
-            try:
-                path = font_manager.findfont(candidate, fallback_to_default=False)
-            except ValueError:
-                continue
-            if font_manager.get_font(path).get_char_index(ord(char)):
-                return path
-    return font_manager.findfont(prop)
+class _LayoutFont(NamedTuple):
+    """The font selection and rcParams that key matplotlib's font objects."""
+
+    paths: str | tuple[str, ...]
+    hinting_factor: int | None
+    kerning_factor: int | None
+    last_resort: bool
+
+
+@functools.lru_cache(maxsize=128)
+def _fallback_paths(prop: font_manager.FontProperties, _key: tuple) -> tuple[str, ...]:
+    """Resolve the same ordered faces as TextToPath on matplotlib 3.11+."""
+    # HarfBuzz can decompose a character in an earlier face even when
+    # only a later face has a direct mapping for it.
+    manager = font_manager.fontManager
+    return tuple(manager._find_fonts_by_props(prop))  # type: ignore[attr-defined]
+
+
+def _layout_font(prop: font_manager.FontProperties) -> _LayoutFont:
+    """Share a font search across glyphs and repeated layout checks."""
+    paths: str | tuple[str, ...]
+    if _LAYOUT_TAKES_FEATURES:
+        # A family alias can change without changing the properties. Also
+        # account for fonts added to the manager and its search directory.
+        fonts = font_manager.fontManager.ttflist
+        rc = mpl.rcParams
+        search = (tuple(rc["font.serif"]), tuple(rc["font.sans-serif"]),
+                  tuple(rc["font.cursive"]), tuple(rc["font.fantasy"]),
+                  tuple(rc["font.monospace"]), id(fonts), len(fonts),
+                  os.getenv("MPL_IGNORE_SYSTEM_FONTS"))
+        paths = _fallback_paths(prop.copy(), search)
+    else:
+        paths = font_manager.findfont(prop)
+    return _LayoutFont(paths, mpl.rcParams.get("text.hinting_factor"),
+                       mpl.rcParams.get("text.kerning_factor"),
+                       mpl.rcParams.get("font.enable_last_resort", False))
 
 
 @functools.lru_cache(maxsize=_LAYOUT_CACHE_SIZE)
-def _shaped_advance_units(fname: str, char: str, shaping: _Shaping) -> float | None:
+def _shaped_advance_units(layout: _LayoutFont, char: str,
+                          shaping: _Shaping) -> float | None:
     """The unhinted advance of a substitute glyph, or None if unchanged.
 
     Text measures without the layout options. Keep that measurement, including
@@ -449,7 +474,7 @@ def _shaped_advance_units(fname: str, char: str, shaping: _Shaping) -> float | N
     """
     from matplotlib.ft2font import LoadFlags  # available from matplotlib 3.10
 
-    font = font_manager.get_font(fname)
+    font = font_manager.get_font(layout.paths)
     font.set_size(_text_to_path.FONT_SCALE, _text_to_path.DPI)
     font.set_text(char, flags=LoadFlags.NO_HINTING)
     ordinary, _ = font.get_width_height()
@@ -460,66 +485,65 @@ def _shaped_advance_units(fname: str, char: str, shaping: _Shaping) -> float | N
     return advance / 64 * _layout_units(_text_to_path)  # 26.6 fixed point
 
 
-def _kern_units(prop: font_manager.FontProperties, left: str,
-                right: str, shaping: _Shaping | None) -> float:
-    """The kern between two characters of the matplotlib font ``prop`` names,
-    in 1/100-em layout units, as matplotlib's own text layout applies it
-    (:func:`_font_kern_units`)."""
-    fname = _glyph_font(prop, left)
-    if len(prop.get_family()) > 1 and _glyph_font(prop, right) != fname:
-        return 0.0  # no kerning between fonts
-    return _font_kern_units(fname, left, right, shaping,
-                            mpl.rcParams["text.hinting_factor"],
-                            mpl.rcParams["text.kerning_factor"])
+def _kern_units(left: _PlainGlyph, right: _PlainGlyph) -> float:
+    """The kern between adjacent plain glyphs in 1/100-em layout units."""
+    prop = left.get_fontproperties()
+    if _LAYOUT_TAKES_FEATURES and prop != right.get_fontproperties():
+        return 0.0
+    return _font_kern_units(_layout_font(prop), left._char, right._char,
+                            left._shaping(), right._shaping())
 
 
 @functools.lru_cache(maxsize=_LAYOUT_CACHE_SIZE)
-def _font_kern_units(fname: str, left: str, right: str, shaping: _Shaping | None,
-                     hinting_factor: Any, kerning_factor: Any) -> float:
-    """The kern between two characters of the font file ``fname``, in 1/100-em
-    layout units: how far kerning alone moves the right glyph in matplotlib's
-    own layout of the pair.
+def _font_kern_units(layout: _LayoutFont, left: str, right: str,
+                     first: _Shaping | None, second: _Shaping | None) -> float:
+    """How far kerning alone moves the right glyph in matplotlib's layout.
 
-    Taking it from matplotlib's layout, rather than from the font's ``kern``
-    table, follows whichever source matplotlib kerns from: the ``kern`` table up
-    to 3.10, and the GPOS table through HarfBuzz from 3.11, where many fonts
-    keep their only kerning or a different one. Before 3.11 the layout sets the
-    right glyph at the left glyph's unhinted advance plus the kern. From 3.11
-    the layout also shapes the pair (it reorders right-to-left text, picks
-    Arabic joining forms, attaches combining marks, hides format characters
-    such as the soft hyphen, and rounds advances), so the kern is the
-    difference between the pair laid out as requested and with ``-kern``
-    appended, keeping the language and all other features the same.
-
-    Zero when the font lacks either character, when the layout does not yield
-    one glyph per character (a ligature), and for right-to-left characters.
-    ``hinting_factor`` and ``kerning_factor`` are the rcParams of those names:
-    matplotlib keys its font objects on them and, before 3.11, kerns through
-    them, so they key this cache too.
+    Up to 3.10 FreeType places it at the left glyph's unhinted advance plus
+    the kern. From 3.11 HarfBuzz also shapes the text, so compare the pair
+    with and without kerning, keeping the language and other features fixed.
+    The label draws its glyphs separately. A kern for a ligature or a
+    contextual substitution would move a different glyph.
     """
     if any(unicodedata.bidirectional(c) in _RTL_CLASSES for c in (left, right)):
         return 0.0
-    font = font_manager.get_font(fname)
-    if not font.get_char_index(ord(left)) or not font.get_char_index(ord(right)):
-        return 0.0
+    font = font_manager.get_font(layout.paths)
     font.set_size(_text_to_path.FONT_SCALE, _text_to_path.DPI)
     pair = left + right
-    options = shaping._asdict() if shaping is not None else {}
+    if not _LAYOUT_TAKES_FEATURES:
+        if not font.get_char_index(ord(left)) or not font.get_char_index(ord(right)):
+            return 0.0
+        kerned = _text_to_path.get_glyphs_with_font(font, pair)[0]
+        if len(kerned) != 2:
+            return 0.0
+        # FreeType's linear advance is unhinted, in 16.16 fixed point.
+        advance = font.load_char(ord(left)).linearHoriAdvance / 65536
+        return (kerned[1][1] - advance) * _layout_units(_text_to_path)
+
+    first = first or _Shaping(None, None)
+    second = second or _Shaping(None, None)
+    if first.features != second.features:
+        return 0.0
+    options = first._asdict()
+    if first.language != second.language:
+        # Index ranges in this pair. Let the layout decide whether the
+        # tags denote different languages.
+        options["language"] = tuple(
+            (tag, i, i + 1) for i, tag in enumerate((first.language, second.language))
+            if isinstance(tag, str))
     kerned = _text_to_path.get_glyphs_with_font(font, pair, **options)[0]
-    if _LAYOUT_TAKES_FEATURES:
-        options["features"] = (options.get("features") or ()) + ("-kern",)
-        unkerned = _text_to_path.get_glyphs_with_font(font, pair, **options)[0]
-    else:
-        unkerned = kerned
+    options["features"] = (first.features or ()) + ("-kern",)
+    unkerned = _text_to_path.get_glyphs_with_font(font, pair, **options)[0]
     if len(kerned) != 2 or len(unkerned) != 2:
         return 0.0
-    _, x_kerned, _, _ = kerned[1]
-    if _LAYOUT_TAKES_FEATURES:
-        _, x_unkerned, _, _ = unkerned[1]
-    else:
-        # FreeType's linear advance is unhinted, in 16.16 fixed point.
-        x_unkerned = font.load_char(ord(left)).linearHoriAdvance / 65536
-    return (x_kerned - x_unkerned) * _layout_units(_text_to_path)
+    kern = kerned[1][1] - unkerned[1][1]
+    if not kern:
+        return 0.0
+    for i, (char, shape) in enumerate(((left, first), (right, second))):
+        single = _text_to_path.get_glyphs_with_font(font, char, **shape._asdict())[0]
+        if len(single) != 1 or not single[0][0] == kerned[i][0] == unkerned[i][0]:
+            return 0.0
+    return kern * _layout_units(_text_to_path)
 
 
 class _CurveFrame:
@@ -1401,25 +1425,23 @@ class _PlainGlyph(_OutlineSegment):
         if self.get_usetex():
             self.set_text(_tex_source(char))
 
-    def _shaping(self, right: _PlainGlyph | None = None) -> _Shaping | None:
-        """Layout options for this glyph alone or for a pair starting here."""
+    def _shaping(self) -> _Shaping | None:
+        """Layout options for the character drawn on its own."""
         if _LAYOUT_TAKES_FEATURES and not self.get_usetex():
             features = self.get_fontfeatures()  # type: ignore[attr-defined]
             language = self.get_language()  # type: ignore[attr-defined]
-            if right is not None:
-                other = right.get_language()  # type: ignore[attr-defined]
-                if language != other:
-                    # Index the ranges in this pair. Let the layout decide
-                    # whether the tags denote different languages.
-                    language = tuple((tag, i, i + 1)
-                                     for i, tag in enumerate((language, other))
-                                     if isinstance(tag, str))
             if features or language:
                 return _Shaping(features, language or None)
         return None
 
     def _content_key(self) -> tuple:
-        return (*super()._content_key(), self._shaping())
+        key = super()._content_key()
+        if _LAYOUT_TAKES_FEATURES and not self.get_usetex():
+            # FontPath includes the face index but cannot be unpickled with
+            # a figure. Keep its hash here, as for the font properties above.
+            layout = _layout_font(self.get_fontproperties())
+            return (*key, hash(layout), self._shaping())
+        return key
 
     def _run_layout(self) -> _TexRunLayout | None:
         """This glyph's run typeset in one LaTeX pass, or None without usetex or
@@ -1437,7 +1459,7 @@ class _PlainGlyph(_OutlineSegment):
             if shaping is not None:
                 prop = self.get_fontproperties()
                 advance = _shaped_advance_units(
-                    _glyph_font(prop, self._char), self._char, shaping)
+                    _layout_font(prop), self._char, shaping)
                 if advance is not None:
                     width = advance * _px_per_unit(renderer, prop.get_size_in_points())
             return width, height
@@ -2032,8 +2054,7 @@ class CurvedText(mtext.Text):
                 if left.get_usetex():
                     kern = left._tex_kern_units()
                 else:
-                    kern = _kern_units(prop, left._char, right._char,
-                                       left._shaping(right))
+                    kern = _kern_units(left, right)
                 kerns[i] = kern * px_per_unit
         return kerns
 

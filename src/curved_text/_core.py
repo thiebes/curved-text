@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import copy
+from collections import OrderedDict
 import functools
 import inspect
 import itertools
@@ -23,7 +24,9 @@ import matplotlib.font_manager as font_manager
 import matplotlib.lines as mlines
 import matplotlib.text as mtext
 import numpy as np
+from matplotlib.axes import Axes
 from matplotlib.backends.backend_agg import RendererAgg
+from matplotlib.figure import SubFigure
 from matplotlib.patheffects import PathEffectRenderer
 from matplotlib.path import Path
 from matplotlib.texmanager import TexManager
@@ -31,9 +34,8 @@ from matplotlib.textpath import TextToPath
 from matplotlib.transforms import Bbox, IdentityTransform
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterator, Sequence
 
-    from matplotlib.axes import Axes
     from matplotlib.cbook import CallbackRegistry
     from numpy.typing import ArrayLike
 
@@ -197,10 +199,20 @@ _TEX_LIGATURES = frozenset(
 # is a control space in a run and sets no item, so it is not counted.
 _TEX_UNPAIRED_CATEGORIES = frozenset({"Cc", "Cf", "Mn", "Me"})
 
-# Usetex plain runs whose layout is kept. Every draw reads each run of every
-# label, and a run missing from the cache is read back from its DVI file, so the
-# cache holds the runs of a large figure; each holds its glyph outlines.
+# Usetex plain runs whose layout is kept. A batch fills this bounded LRU by
+# individual run, so a later label can reuse one without repeating the batch.
 _TEX_RUN_CACHE_SIZE = 1024
+# Keep batches within TeX's page/dimension limits. The height is an estimate;
+# if a batch cannot be read as one page it is divided and retried.
+_TEX_BATCH_HEIGHT_PT = 4800
+_TEX_BATCH_MAX_RUNS = 512
+# Keep the sources of a bounded number of successful batches, independently
+# of the (much larger) glyph arrays in the run cache. This lets a run find
+# its DVI after eviction, even if the labels in the figure have changed.
+_TEX_BATCH_HISTORY_SIZE = 32
+_TEX_PREFETCH_ERRORS = (RuntimeError, ValueError, OSError, LookupError)
+# The 2sp rules between rows cannot be confused with the 1sp edge rules.
+_TEX_ROW_SEPARATOR = r"\hrule width 2sp height 2sp depth 0sp"
 
 # TeX source matplotlib measures every usetex text against: its box is the least
 # height and depth matplotlib gives a line of usetex text.
@@ -242,6 +254,18 @@ class _TexRunLayout(NamedTuple):
     widths: tuple[float, ...]
     spans: tuple[float, ...]
     heights: tuple[float, ...]
+
+
+class _TexRunKey(NamedTuple):
+    chars: str
+    size: float
+    config: tuple[str, ...]
+
+
+# A missing entry differs from None, which records an unpairable run.
+_tex_run_cache: OrderedDict[_TexRunKey, _TexRunLayout | None] = OrderedDict()
+_tex_batch_history: OrderedDict[
+    tuple[_TexRunKey, ...], frozenset[_TexRunKey]] = OrderedDict()
 
 
 class _TexItem(NamedTuple):
@@ -1107,64 +1131,88 @@ def _tex_source(char: str) -> str:
     return _CHAR_TO_TEX.get(char, char)
 
 
-def _tex_run_layout(chars: str, size: float) -> _TexRunLayout | None:
-    """The plain run ``chars`` typeset by LaTeX in one pass at ``size`` points
-    (:func:`_typeset_tex_run`), or None when its characters are typeset one at
-    a time."""
-    # The rcParams matplotlib's TexManager writes a LaTeX job's preamble from:
-    # the user's preamble, the font family, and each family's font list, from
-    # which it picks the font package ("Times" in font.serif loads mathptmx).
-    # Font lists are lists; their text form is hashable and keeps every entry.
+def _tex_config() -> tuple[str, ...]:
+    """The rcParams matplotlib's TexManager writes the LaTeX preamble from."""
     rc = mpl.rcParams
-    tex_config = tuple(str(value) for value in (
-        rc["text.latex.preamble"], rc["font.family"], rc["font.serif"],
-        rc["font.sans-serif"], rc["font.cursive"], rc["font.monospace"]))
-    return _typeset_tex_run(chars, size, tex_config)
+    return tuple(str(rc[key]) for key in (
+        "text.latex.preamble", "font.family", "font.serif", "font.sans-serif",
+        "font.cursive", "font.monospace"))
 
 
-@functools.lru_cache(maxsize=_TEX_RUN_CACHE_SIZE)
-def _typeset_tex_run(chars: str, size: float,
-                     tex_config: tuple[str, ...]) -> _TexRunLayout | None:
-    """Typeset the plain run ``chars`` with one LaTeX pass and split it per
-    character.
+def _remember_tex_run(key: _TexRunKey, layout: _TexRunLayout | None) -> None:
+    _tex_run_cache[key] = layout
+    _tex_run_cache.move_to_end(key)
+    if len(_tex_run_cache) > _TEX_RUN_CACHE_SIZE:
+        _tex_run_cache.popitem(last=False)
 
-    One pass, rather than one per distinct character, keeps TeX's kerning
-    between neighbors. Each printing character sets one glyph, or one rule
-    (``\\_`` draws a rule in the default encoding); taken in order along the
-    run, the items pair with the printing characters. The run returns None, to
-    be typeset one character at a time, when a printing character may not set
-    exactly one item of its own (``_TEX_UNPAIRED_CATEGORIES``), or when the run
-    sets a different number of items (an accented letter can set an accent and
-    a letter).
 
-    ``tex_config`` holds the rcParams matplotlib's TexManager writes the LaTeX
-    preamble from (see :func:`_tex_run_layout`); it keys the cache only, so a
-    change to any of them typesets the run again.
-    """
-    printing_chars = [char for char in chars if not char.isspace()]
-    if any(unicodedata.category(char) in _TEX_UNPAIRED_CATEGORIES
-           for char in printing_chars):
+def _tex_run_layout(chars: str, size: float) -> _TexRunLayout | None:
+    """The cached TeX layout of a plain run, or None for per-character fallback."""
+    key = _TexRunKey(chars, size, _tex_config())
+    if key in _tex_run_cache:
+        _tex_run_cache.move_to_end(key)
+        return _tex_run_cache[key]
+    if _reuse_tex_batch(key):
+        return _tex_run_cache[key]
+    result = _typeset_tex_run(chars, size)
+    _remember_tex_run(key, result)
+    return result
+
+
+def _tex_run_can_pair(chars: str) -> bool:
+    return not any(unicodedata.category(char) in _TEX_UNPAIRED_CATEGORIES
+                   for char in chars if not char.isspace())
+
+
+def _typeset_tex_run(chars: str, size: float) -> _TexRunLayout | None:
+    """Typeset one plain run on its own, retaining TeX's kerning. Return None
+    where glyphs and rules cannot be paired one-to-one with its characters."""
+    if not _tex_run_can_pair(chars):
         return None
     converter = _tex_to_path(size)
     source = _tex_run_source(chars)
+    page, glyph_info, glyph_map, rects = _tex_page(converter, source)
+    start, *rules, end = page.boxes
+    items = _tex_items(page.text, glyph_info, glyph_map, rules, rects[1:-1])
+    return _tex_layout_from_items(chars, size, converter, items, start, end)
+
+
+def _tex_page(converter: TextToPath, source: str):
+    """Read the one DVI page and let matplotlib extract its own glyph paths."""
     with dviread.Dvi(TexManager().make_dvi(source, converter.FONT_SCALE),
                      converter.DPI) as dvi:
         page, = dvi
-    # get_glyphs_tex reads the same page, listing the glyphs in the order of
-    # ``page.text`` and the rules in the order of ``page.boxes``, which pairs
-    # each item's outline with its position and width. The first and last rules
-    # are the edge rules that bound the run, not characters.
     glyph_info, glyph_map, rects = converter.get_glyphs_tex(
-        font_manager.FontProperties(size=size), source)
-    start, *rules, end = page.boxes
-    items = sorted(
-        [_TexItem(text.x, text.width, _place_glyph(glyph_map, *info))
-         for text, info in zip(page.text, glyph_info)]
-        + [_TexItem(box.x, box.width,
-                    (np.asarray(verts, float), np.asarray(codes)))
-           for box, (verts, codes) in zip(rules, rects[1:-1])],
-        key=lambda item: item.x)
-    if len(items) != len(printing_chars):
+        font_manager.FontProperties(size=converter.FONT_SCALE), source)
+    return page, glyph_info, glyph_map, rects
+
+
+def _tex_items(text, glyph_info, glyph_map, rules, rects, *, baseline=None
+               ) -> list[_TexItem]:
+    """Combine the glyphs and rules in display order. In a batch, the rows
+    share an x origin but sit on different baselines. Only baseline-aligned
+    items are split here; unusual vertical positioning uses a standalone run.
+    Rebuild the y coordinates from the rule height, not a subtraction of two
+    large page coordinates, so the single-run paths are unchanged exactly.
+    """
+    glyphs = []
+    for t, info in zip(text, glyph_info):
+        if baseline is not None:
+            info = (info[0], info[1], 0.0, info[3])
+        glyphs.append(_TexItem(t.x, t.width, _place_glyph(glyph_map, *info)))
+    rule_items = []
+    for box, (verts, codes) in zip(rules, rects):
+        verts = np.asarray(verts, float)
+        if baseline is not None:
+            verts = verts.copy()
+            verts[:-1, 1] = np.where(verts[:-1, 1] == box.y, 0.0, box.height)
+        rule_items.append(_TexItem(box.x, box.width, (verts, np.asarray(codes))))
+    return sorted(glyphs + rule_items, key=lambda item: item.x)
+
+
+def _tex_layout_from_items(chars, size, converter, items, start, end):
+    """Recover character widths, spans, heights and outlines from TeX items."""
+    if len(items) != sum(not char.isspace() for char in chars):
         return None
     lefts = _char_lefts(chars, items, start.x + start.width, end.x)
     units = _layout_units(converter)
@@ -1190,6 +1238,263 @@ def _typeset_tex_run(chars: str, size: float,
         heights.append(max(min_height, Path(verts, codes).get_extents().height))
     return _TexRunLayout(tuple(outlines), tuple(widths), tuple(spans),
                          tuple(heights))
+
+
+def _tex_batch_source(runs: list[str]) -> str:
+    """One indivisible TeX box with a row for each run, left-aligned and
+    separated by distinctive rules with a gap on each side. The individual
+    runs keep their original mboxes and hence their kerning and spaces."""
+    pieces = [r"\mbox{\vbox{\offinterlineskip ", _TEX_ROW_SEPARATOR]
+    for chars in runs:
+        pieces.extend((r"\kern1pt\hbox{", _tex_run_source(chars),
+                       r"}\kern1pt", _TEX_ROW_SEPARATOR))
+    return "".join(pieces) + "}}"
+
+
+def _typeset_tex_batch(
+    keys: list[_TexRunKey], *, wanted: frozenset[_TexRunKey] | None = None
+) -> dict[_TexRunKey, _TexRunLayout]:
+    """Read the rows of one job at a shared size. Return only rows whose
+    separation and baseline can be established and whose items pair one-to-one;
+    other rows are retried on their own. A malformed page is retried in smaller
+    batches by the caller. When recovering an existing batch, ``wanted`` skips
+    layout construction for other rows but still validates the page boundaries.
+    """
+    size = keys[0].size
+    converter = _tex_to_path(size)
+    source = _tex_batch_source([key.chars for key in keys])
+    page, glyph_info, glyph_map, rects = _tex_page(converter, source)
+    boxes = page.boxes
+    if not boxes or len(boxes) != len(rects) or len(page.text) != len(glyph_info):
+        raise ValueError("unexpected TeX batch page")
+    # Use the first separator's size, checking both dimensions and the expected
+    # number of rows. This works at any DPI without relying on rounded pixels.
+    separator = boxes[0]
+    markers = [i for i, box in enumerate(boxes)
+               if box.width == separator.width and box.height == separator.height]
+    if (len(markers) != len(keys) + 1 or markers[-1] != len(boxes) - 1
+            or separator.x != 0 or separator.width != separator.height
+            or separator.width <= 0):
+        raise ValueError("unexpected TeX batch separators")
+    result = {}
+    cursor = 0
+    for key, first, last in zip(keys, markers, markers[1:]):
+        row_boxes = boxes[first + 1:last]
+        if boxes[first].y <= boxes[last].y or len(row_boxes) < 2:
+            raise ValueError("unexpected TeX batch row")
+        # DVI lists glyphs in the order they were written. The separator rules
+        # bound the full row vertically, even where a glyph is raised or lowered.
+        begin = cursor
+        while cursor < len(page.text) and page.text[cursor].y > boxes[last].y:
+            if page.text[cursor].y >= boxes[first].y:
+                raise ValueError("TeX glyph outside its batch row")
+            cursor += 1
+        row_text = page.text[begin:cursor]
+        start, *rules, end = row_boxes
+        # A regular run starts at x=0 and all its items lie on the baseline.
+        # Do not try to infer unusual positions or rules: the single-run
+        # converter already handles those cases.
+        if (start.x != 0 or start.y != end.y or end.x < start.x
+                or not boxes[last].y < start.y < boxes[first].y
+                or any(edge.width * 2 != separator.width
+                       or edge.height * 2 != separator.height for edge in (start, end))
+                or any(t.y != start.y for t in row_text)
+                or any(box.y != start.y for box in rules)):
+            continue
+        if wanted is not None and key not in wanted:
+            continue
+        items = _tex_items(row_text, glyph_info[begin:cursor], glyph_map,
+                           rules, rects[first + 2:last - 1], baseline=start.y)
+        layout = _tex_layout_from_items(key.chars, size, converter, items, start, end)
+        if layout is not None:
+            result[key] = layout
+    if cursor != len(page.text):
+        raise ValueError("unassigned TeX batch glyphs")
+    return result
+
+
+def _tex_source_on_disk(source: str, size: float) -> bool:
+    """A speculative cache lookup must not raise on another label's input."""
+    try:
+        return os.path.isfile(TexManager().get_basefile(source, size) + ".dvi")
+    except _TEX_PREFETCH_ERRORS:
+        return False
+
+
+def _tex_run_on_disk(key: _TexRunKey) -> bool:
+    """Reuse an existing standalone DVI rather than recompile it in a batch."""
+    return _tex_source_on_disk(_tex_run_source(key.chars), key.size)
+
+
+def _tex_batch_on_disk(keys: Sequence[_TexRunKey]) -> bool:
+    return len(keys) > 1 and _tex_source_on_disk(
+        _tex_batch_source([key.chars for key in keys]), keys[0].size)
+
+
+def _remember_tex_batch(keys: Sequence[_TexRunKey],
+                        layouts: dict[_TexRunKey, _TexRunLayout]) -> None:
+    for key, layout in layouts.items():
+        _remember_tex_run(key, layout)
+    if layouts:
+        group = tuple(keys)
+        _tex_batch_history[group] = frozenset(layouts)
+        _tex_batch_history.move_to_end(group)
+        if len(_tex_batch_history) > _TEX_BATCH_HISTORY_SIZE:
+            _tex_batch_history.popitem(last=False)
+
+
+def _reuse_tex_batch(key: _TexRunKey,
+                     active: set[_TexRunKey] | None = None) -> bool:
+    """Recover an evicted run from a recent batch's existing DVI.
+
+    Recover only the requested run and its peers in the current figure (if
+    known). Preserve active cache hits rather than rebuilding them. Refilling
+    an entire historic batch can evict the working set of a small figure.
+    The history holds successful row membership independently of admission
+    to the layout cache. If the file was removed, fall back normally.
+    """
+    for group in reversed(_tex_batch_history):
+        members = _tex_batch_history[group]
+        if key not in members:
+            continue
+        if _tex_run_on_disk(key):
+            return False  # a standalone DVI is cheaper to read
+        if not _tex_batch_on_disk(group):
+            continue
+        relevant = members.intersection(active) if active is not None else frozenset()
+        relevant = relevant.union((key,))
+        wanted = relevant.difference(_tex_run_cache).union((key,))
+        try:
+            layouts = _typeset_tex_batch(list(group), wanted=wanted)
+        except _TEX_PREFETCH_ERRORS:
+            continue
+        if key in layouts:
+            # Protect resident active peers before inserting the recovered
+            # rows, so a batch can be restored together even in a full LRU.
+            for member in group:
+                if member in relevant and member in _tex_run_cache:
+                    _tex_run_cache.move_to_end(member)
+            for member, layout in layouts.items():
+                _remember_tex_run(member, layout)
+            # Rows not examined during this recovery are still known members
+            # of the earlier successful batch.
+            _tex_batch_history[group] = members.difference(wanted).union(layouts)
+            _tex_batch_history.move_to_end(group)
+            # Even if the layout cache is now smaller than the original
+            # batch, retain the particular run that the caller requested.
+            _remember_tex_run(key, layouts[key])
+            return True
+    return False
+
+
+def _prefetch_tex_group(keys: list[_TexRunKey]) -> None:
+    """Populate the cache opportunistically, without reporting errors from
+    a label that is not actually being placed yet. A rejected job is divided
+    until the bad run is isolated; its own ordinary placement still raises
+    the original error, if it is ever drawn."""
+    if not keys:
+        return
+    if len(keys) == 1:
+        key = keys[0]
+        try:
+            _tex_run_layout(key.chars, key.size)
+        except _TEX_PREFETCH_ERRORS:
+            pass
+        return
+    try:
+        layouts = _typeset_tex_batch(keys)
+    except _TEX_PREFETCH_ERRORS:
+        middle = len(keys) // 2
+        _prefetch_tex_group(keys[:middle])
+        _prefetch_tex_group(keys[middle:])
+        return
+    _remember_tex_batch(keys, layouts)
+    for key in keys:
+        if key not in layouts:
+            _prefetch_tex_group([key])
+
+
+def _prefetch_stable_tex_group(keys: list[_TexRunKey]) -> None:
+    """Prefer a DVI for the stable group over a job for its current misses.
+
+    Standalone files from prior draws remain reusable. The reduced group
+    excluding those files also has stable membership while they exist.
+    """
+    if len(keys) < 2:
+        return  # ordinary placement handles an isolated run
+    if _tex_batch_on_disk(keys):
+        _prefetch_tex_group(keys)
+        return
+    standalone, remaining = [], []
+    for key in keys:
+        if _tex_run_on_disk(key):
+            standalone.append(key)
+        else:
+            remaining.append(key)
+    # Check the reduced group before dropping in-memory hits. This recovers
+    # a cached batch after eviction, even when the history no longer has it.
+    if remaining != keys and _tex_batch_on_disk(remaining):
+        _prefetch_tex_group(remaining)
+    else:
+        _prefetch_tex_group([key for key in remaining
+                             if key not in _tex_run_cache])
+    for key in standalone:
+        if key not in _tex_run_cache:
+            _prefetch_tex_group([key])
+
+
+def _tex_labels_in_draw_order(parent, *, saving: bool) -> Iterator[CurvedText]:
+    """Traverse standard figure/subfigure/axes containers in stable zorder.
+
+    Inset axes are children of their axes rather than separate figure axes.
+    Only visit visible, participating containers and labels, as matplotlib's
+    draw does. No draw list or artist references are kept between calls.
+    """
+    children = (child for child in parent.get_children()
+                if isinstance(child, (Axes, SubFigure, CurvedText)))
+    try:
+        ordered = sorted(children, key=lambda artist: artist.get_zorder())
+    except Exception:
+        # A malformed artist order must not break an independent measurement.
+        return
+    for child in ordered:
+        if not child.get_visible():
+            continue
+        if child.get_animated() and (not saving or not isinstance(parent, Axes)):
+            continue
+        if isinstance(child, CurvedText):
+            yield child
+        else:
+            yield from _tex_labels_in_draw_order(child, saving=saving)
+
+
+def _tex_labels_in_measurement_order(parent, *, bbox_only: bool
+                                     ) -> Iterator[CurvedText]:
+    """Traverse bounding-box participants in layout order, not zorder.
+
+    Figure and subfigure layout visits subfigures before local axes. Within
+    an axes, use matplotlib's own default list (including inset axes), in
+    the order in which get_tightbbox measures it. A direct measurement of
+    an artist outside that list instead uses the unsorted visible children.
+    No bounding boxes of peers are measured here.
+    """
+    try:
+        children = (parent.get_default_bbox_extra_artists()
+                    if isinstance(parent, Axes) and bbox_only
+                    else parent.get_children())
+    except Exception:
+        # A custom artist or axes must not prevent an independent measurement.
+        return
+    if not isinstance(parent, Axes):
+        children = [child for child in children if isinstance(child, SubFigure)] + [
+            child for child in children if isinstance(child, Axes)]
+    for child in children:
+        if not child.get_visible():
+            continue
+        if isinstance(child, CurvedText):
+            yield child
+        elif isinstance(child, (Axes, SubFigure)):
+            yield from _tex_labels_in_measurement_order(child, bbox_only=bbox_only)
 
 
 def _tex_run_source(chars: str) -> str:
@@ -2299,11 +2604,12 @@ class CurvedText(mtext.Text):
         curve_px = self._curve_px()
         key = self._placement_key(renderer, curve_px)
         if key != self._placed_key:
-            self._place(renderer, curve_px, key)
+            self._place(renderer, curve_px, key, measuring=True)
         return self._placement
 
     def _place(self, renderer, curve_px: np.ndarray | None = None,
-               key: tuple | None = None) -> _Placement | None:
+               key: tuple | None = None, *,
+               measuring: bool = False) -> _Placement | None:
         """Place the label for ``renderer`` (:meth:`_place_on_curve`), keep the
         placement with its key, which voids what was measured from the last,
         and return it. The segments are not touched: a draw gives them their
@@ -2312,7 +2618,8 @@ class CurvedText(mtext.Text):
             curve_px = self._curve_px()
         if key is None:
             key = self._placement_key(renderer, curve_px)
-        self._placement = self._place_on_curve(renderer, curve_px)
+        self._placement = self._place_on_curve(renderer, curve_px,
+                                               measuring=measuring)
         self._placed_key = key
         self._extent_cache = None
         self._glyph_box_cache = None
@@ -2334,6 +2641,13 @@ class CurvedText(mtext.Text):
         if self._curve_floats is None:
             self._curve_floats = (_axis_floats(axes.xaxis, self._cx),
                                   _axis_floats(axes.yaxis, self._cy))
+        return self._curve_px_from_floats()
+
+    def _curve_px_from_floats(self) -> np.ndarray | None:
+        """Transform an already converted curve, without converting units."""
+        axes = self.axes
+        if axes is None or self._curve_floats is None:
+            return None
         x, y = self._curve_floats
         return axes.transData.transform(np.column_stack(
             [_gaps_outside_domain(axes.get_xscale(), x),
@@ -2392,6 +2706,10 @@ class CurvedText(mtext.Text):
         if self._glyph_box_cache is None:
             boxes = []
             if self._placement is not None:
+                # A draw may have left a valid placement but evicted this
+                # label's TeX layouts before layout measures its outlines.
+                # Recover in measurement order even without a new placement.
+                self._prefetch_tex_runs(measuring=True)
                 for seg, place in zip(self._segments, self._placement.segments):
                     path = seg._placed_path(renderer, place)
                     if path is not None:
@@ -2545,8 +2863,151 @@ class CurvedText(mtext.Text):
                                  work._arc))
         return work, rounded, anchor
 
-    def _place_on_curve(self, renderer, curve_px: np.ndarray | None
-                        ) -> _Placement | None:
+    def _tex_run_keys(self, config: tuple[str, ...]) -> list[_TexRunKey]:
+        """The TeX plain runs this label will measure, once each, in order."""
+        return list(dict.fromkeys(
+            _TexRunKey(seg._run_text, float(seg.get_fontsize()), config)
+            for seg in self._segments
+            if isinstance(seg, _PlainGlyph) and seg.get_usetex()))
+
+    def _tex_working_set(self, current: list[_TexRunKey],
+                         config: tuple[str, ...], *,
+                         measuring: bool = False) -> list[_TexRunKey]:
+        """The cache-sized placement-order window containing this label.
+
+        Count distinct runs within each window, keeping a label together and
+        allowing a repeated run to occur in more than one window. Use only
+        drawable peers with available converted coordinates, not merely
+        artists whose visible flag is set.
+        """
+        fig = self.figure
+        while fig is not None and fig.figure is not fig:
+            fig = fig.figure
+        if fig is None:
+            return current
+        saving = fig.canvas.is_saving() if fig.canvas is not None else False
+        if not self.get_visible() or (not measuring and self.get_animated()
+                                      and not saving):
+            return current  # explicitly measured or drawn outside the tree
+
+        if measuring:
+            # Layout uses the default bbox-extra list, not the draw list.
+            # An explicitly measured clipped or out-of-layout label may not
+            # be on that list; preserve batching for such calls using the
+            # visible insertion order instead.
+            try:
+                bbox_only = (self.axes is not None and
+                             self in self.axes.get_default_bbox_extra_artists())
+            except Exception:
+                return current
+            labels = _tex_labels_in_measurement_order(fig, bbox_only=bbox_only)
+        else:
+            labels = _tex_labels_in_draw_order(fig, saving=saving)
+        window: dict[_TexRunKey, None] = {}
+        contains_self = False
+        for label in labels:
+            if label is self:
+                keys = current  # placement has already found a valid stretch
+            else:
+                try:
+                    keys = label._tex_run_keys(config)
+                    if not keys or any(not math.isfinite(key.size) for key in keys):
+                        continue
+                    curve = label._curve_px_from_floats()
+                    if (curve is None or
+                            _stretch_at(curve, label._pos, label._anchor) is None):
+                        continue
+                except Exception:
+                    # Geometry inspection is speculative, including custom
+                    # transforms. Defer that peer's failure to its own draw.
+                    continue
+            if len(keys) > _TEX_RUN_CACHE_SIZE:
+                # An oversized label uses ordinary placement. Don't prefetch
+                # across it: it may evict every preceding cached layout.
+                if contains_self:
+                    break
+                window.clear()
+                continue
+            extra = sum(key not in window for key in keys)
+            if len(window) + extra > _TEX_RUN_CACHE_SIZE:
+                if contains_self:
+                    break
+                window.clear()
+            window.update(dict.fromkeys(keys))
+            if label is self:
+                contains_self = True
+        # A label measured directly might not participate in the draw tree.
+        return list(window) if contains_self else current
+
+    def _prefetch_tex_runs(self, *, measuring: bool = False) -> None:
+        """Find the cold label's stable, cache-sized placement-order window.
+
+        Historical batches admit only missing layouts relevant to that
+        window, even when their original rows are interleaved in this figure.
+        A warm draw never walks the figure, and no artists are cached.
+
+        Custom preambles may define global state that differs between separate
+        TeX documents and a shared one. Keep their existing single-run behavior.
+        """
+        if (not any(isinstance(seg, _PlainGlyph) and seg.get_usetex()
+                    for seg in self._segments) or mpl.rcParams["text.latex.preamble"]):
+            return
+        config = _tex_config()
+        current = self._tex_run_keys(config)
+        saved = {key: _tex_run_cache[key] for key in current
+                 if key in _tex_run_cache}
+        if (len(saved) == len(current) or len(current) > _TEX_RUN_CACHE_SIZE
+                or any(not math.isfinite(key.size) for key in current)):
+            return
+        if all(not _tex_run_can_pair(key.chars) or _tex_run_on_disk(key)
+               for key in current if key not in saved):
+            # There is no cold pairable job to batch. Avoid probing geometry
+            # for a figure whose standalone files can be read directly.
+            return
+
+        def save_current():
+            # A label can straddle batches or sizes. Preserve its runs locally
+            # while other batches are read, then restore them to the LRU.
+            saved.update((key, _tex_run_cache[key]) for key in current
+                         if key in _tex_run_cache)
+
+        peers = self._tex_working_set(current, config, measuring=measuring)
+        active = set(peers)
+        # The whole window fits in the cache. Promote its resident rows
+        # before admitting any cold ones, so unrelated rows are evicted first
+        # even when this window's runs come from multiple historical batches.
+        for key in peers:
+            if key in _tex_run_cache:
+                _tex_run_cache.move_to_end(key)
+
+        for key in current:
+            if key not in saved:
+                if not _tex_run_can_pair(key.chars):
+                    saved[key] = None
+                elif _reuse_tex_batch(key, active):
+                    save_current()
+        if len(saved) < len(current):
+            by_size: dict[float, list[_TexRunKey]] = {}
+            for key in peers:
+                if _tex_run_can_pair(key.chars):
+                    by_size.setdefault(key.size, []).append(key)
+            needed = set(current) - saved.keys()
+            for size, keys in by_size.items():
+                if not needed.intersection(keys):
+                    continue
+                limit = max(1, min(_TEX_RUN_CACHE_SIZE, _TEX_BATCH_MAX_RUNS,
+                                  int(_TEX_BATCH_HEIGHT_PT / (size + 2))))
+                for start in range(0, len(keys), limit):
+                    group = keys[start:start + limit]
+                    if needed.intersection(group):
+                        _prefetch_stable_tex_group(group)
+                        save_current()
+                        needed.difference_update(saved)
+        for key, layout in saved.items():
+            _remember_tex_run(key, layout)
+
+    def _place_on_curve(self, renderer, curve_px: np.ndarray | None, *,
+                        measuring: bool = False) -> _Placement | None:
         """Place every segment and the casing along the curve, given in display
         pixels as ``curve_px``, for this renderer: the label's whole layout,
         recomputed on every draw. Returns the placement, which it leaves for
@@ -2564,6 +3025,7 @@ class CurvedText(mtext.Text):
         if stretch is None:
             return None
         points, s_anchor = stretch
+        self._prefetch_tex_runs(measuring=measuring)
         sizes = [t._size_px(renderer) for t in self._segments]
         widths = [width for width, _ in sizes]
         heights = [height for _, height in sizes]

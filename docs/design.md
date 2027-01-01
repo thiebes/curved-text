@@ -762,8 +762,8 @@ plain-text runs, and the last puts the `valign` lines on the drawn font.
   190 pt). The DPI is rounded up to a whole number, and `_layout_units` rescales
   the outline to 1/100-em layout units by the remaining factor, which is within
   1% of 1 up to 72 pt.
-- **One LaTeX pass per plain run.** Each plain run is typeset once
-  (`_typeset_tex_run`) and split per character. Typesetting each character on
+- **One layout per plain run.** Each plain run is typeset together
+  and split per character. Typesetting each character on
   its own would run LaTeX once per distinct character and lose TeX's kerning
   between neighbors. Each printing character sets one item, a glyph or a rule
   (`\_` draws a rule in the default encoding), and the items, taken in order
@@ -777,13 +777,42 @@ plain-text runs, and the last puts the `valign` lines on the drawn font.
   its TeX box to within a fraction of a pixel (0.3 px at 26 pt).
   The run sits in an `\mbox`, so a long run stays on one line instead of
   breaking where matplotlib's LaTeX paragraph ends.
-- **Cost.** LaTeX runs once per distinct plain run, as matplotlib runs it once
-  per usetex string. A 37-character label's first draw takes about 2 s with an
-  empty TeX cache. Typesetting per character was rejected: a new string could
-  reuse characters already in TeX's cache, but each distinct character costs a
-  run (9 to 10 s for the same label), and TeX never sets two characters
-  together, so nothing is kerned. One LaTeX job per draw for every new run would
-  cut the cost of a figure with many short new labels (see Deferred).
+- **Batching cold runs.** When a label needs a run not in the in-memory
+  cache, it finds its cache-sized window in the figure's placement order.
+  The standard figure, subfigure and axes containers are traversed in
+  stable zorder for drawing. Bounding-box measurement instead follows
+  matplotlib's default bbox-extra artist lists in layout order. Those lists
+  exclude out-of-layout labels and may also exclude clipped labels,
+  depending on the matplotlib version. Direct measurements outside those
+  lists use visible insertion order. Separating the two
+  orders avoids refilling draw-order windows repeatedly during constrained
+  layout, including when a measurement reuses a valid placement but needs
+  its outlines again. Only visible labels with a drawable display-space stretch and
+  finite font sizes participate. Speculative geometry checks use existing
+  converted coordinates without converting another label's units or measuring
+  its text; unavailable or invalid geometry is left to ordinary placement.
+  Windows hold at most 1024 distinct run keys, keep each label together, and
+  allow the same run in successive windows. Oversized labels use ordinary
+  placement without prefetching across them. When all missing runs already
+  have standalone DVI files or cannot be paired, ordinary placement reads
+  them directly without planning a window. Current-window resident layouts
+  are promoted in the LRU before admitting missing layouts.
+  Within a window, the renderer first looks for a recent batch containing a
+  required run. Otherwise, the stable placement order defines groups at
+  each font size; the groups are bounded by TeX's page limits. Only groups
+  needed by the current label are loaded. Each run occupies its own left-aligned
+  horizontal box in a vertical box, between separator rules. The DVI reader
+  and matplotlib's own glyph extraction recover the rows, preserving the
+  original x positions and normalizing their baselines. If a row cannot be
+  split safely, it is retried alone; a failed batch is divided until the
+  erroneous run is isolated, so a sibling's error (including a failure to
+  hash its TeX source during a speculative disk-cache lookup) is reported
+  only when that sibling is measured. A nonempty user preamble retains
+  separate runs: TeX commands can define document-global state, so sharing a
+  document could change their meaning. Math runs and the font-line probes
+  keep their existing behavior. An existing standalone DVI file is reused
+  rather than recompiled as part of a new batch. A draw with all its
+  layouts in memory never gathers runs from peers.
 - **Cache.** Runs are cached per run, size, and the rcParams matplotlib's
   `TexManager` writes the LaTeX preamble (the LaTeX setup commands that come
   before the text) from: the user's preamble, `font.family`, and each family's
@@ -795,7 +824,23 @@ plain-text runs, and the last puts the `valign` lines on the drawn font.
   matplotlib 3.10 and 3.11, and a draw reads every glyph's run, which tripled
   the redraw time of a figure with ten labels. The cache holds 1024 runs, enough
   that a large figure's runs are not read back from their DVI files on every
-  draw.
+  draw. A separate bounded history records the keys and successful row
+  membership of the 32 most recently used batches, without glyph arrays,
+  figures, renderers, or artists. An evicted run can recover its layout by
+  reading its existing batch DVI, even if its former peers are no longer in
+  the figure. The reader traverses the page but reconstructs and admits only
+  missing rows relevant to the current measurement- or draw-order window
+  (or just the requested row without figure context). This protects all of
+  the window's warm rows, even if its labels come from interleaved historical
+  batches.
+  The window is computed on demand; no artist references or draw plan are
+  retained between calls. A partial recovery preserves the recorded membership
+  of other rows. If that history is unavailable, the stable group or the group excluding
+  existing standalone DVIs can locate its earlier batch on disk
+  regardless of which layouts are currently cached. A different collection
+  or order of labels or an older batch beyond the history can still require
+  a new job; there is no additional persistent cache beyond matplotlib's
+  DVI files.
 - **Ligatures and characters that cannot be paired.** TeX fonts join pairs such
   as `fi`, `--`, and ` `` ` into one glyph, which would leave two characters
   with one item; an empty group between such a pair keeps them apart
@@ -1033,8 +1078,6 @@ Each bullet states an invariant that tests pin and names one or two of them in
   before (a combining mark), is typeset one character at a time without
   kerning. Pairing items with characters there needs a way to tell which items
   belong to which character.
-- One LaTeX job per draw for every usetex run not yet cached, so a figure with
-  many short new labels starts LaTeX once rather than once per label.
 
 ## Ecosystem constraints
 

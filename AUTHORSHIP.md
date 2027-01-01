@@ -20,7 +20,7 @@ intellectual and technical significance rather than commit counts, lines of
 code, or duration of involvement.
 
 Contributors whose work does not meet the authorship threshold will receive
-acknowledgment in the project's contributor list.
+acknowledgment in the project's [contributor list](CONTRIBUTORS.md).
 
 ## Recognition and continuity
 

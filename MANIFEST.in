@@ -1,2 +1,2 @@
-include tests/conftest.py
+include tests/conftest.py tests/gallery_compare.py
 include CITATION.cff AUTHORSHIP.md CONTRIBUTORS.md

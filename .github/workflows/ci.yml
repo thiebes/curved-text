@@ -99,7 +99,38 @@ jobs:
         # figure that skips fails the test instead.
         env:
           CURVED_TEXT_GALLERY_COMPLETE: ${{ matrix.usetex && '1' || '' }}
+          CURVED_TEXT_GALLERY_COMPARE: ${{ matrix.usetex && '1' || '' }}
+          CURVED_TEXT_GALLERY_REPORT_DIR: ${{ runner.temp }}/gallery-comparison
         run: pytest -q
+      - name: Summarize gallery image comparison
+        if: always() && matrix.usetex
+        continue-on-error: true
+        env:
+          REPORT_DIR: ${{ runner.temp }}/gallery-comparison
+        run: |
+          if [ -f "$REPORT_DIR/report.txt" ]; then
+            {
+              echo '## Gallery image comparison (advisory)'
+              echo
+              echo '```text'
+              cat "$REPORT_DIR/report.txt"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            if grep -qE '[1-9][0-9]* flagged for review[.]' "$REPORT_DIR/report.txt"; then
+              echo '::warning::Gallery image comparison flagged differences; see the job summary and gallery-comparison artifact.'
+            fi
+          else
+            echo '::warning::Gallery image comparison report was not produced.'
+          fi
+      - name: Upload gallery comparison evidence
+        if: always() && matrix.usetex
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: gallery-comparison
+          path: ${{ runner.temp }}/gallery-comparison
+          if-no-files-found: ignore
+          retention-days: 14
 
   # The matplotlib floor declared in pyproject.toml. Mathtext support relies on
   # get_glyphs_mathtext, Path.code_type, and the parse_math kwarg, and usetex

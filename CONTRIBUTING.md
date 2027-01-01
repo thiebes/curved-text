@@ -76,6 +76,36 @@ fail instead, as the continuous integration (CI) job that installs every
 requirement does. The module skips itself in a source distribution, which
 includes `tests/` but not `examples/`.
 
+The complete-gallery CI job also runs an advisory image comparison against
+`examples/images/`, using the files the smoke test has already rendered.
+Run it locally with:
+
+```bash
+pytest -q --gallery-compare tests/test_examples.py
+```
+
+The pytest terminal summary and CI job summary identify byte-identical files,
+encoding/metadata-only differences, changed pixels or animation playback,
+missing references, and comparison errors. For changed files the report gives
+dimensions, frame counts, changed RGBA pixel counts and fractions across
+comparable frames, and the maximum channel difference (0 to 255). GIF frame
+counts, durations, and loop counts are compared as well. CI retains a
+`gallery-comparison` artifact with the report, actual and reference files
+where available, and a grayscale maximum-channel difference image for the
+frame with the most changed pixels where possible (black means unchanged).
+To save the same evidence locally, set
+`CURVED_TEXT_GALLERY_REPORT_DIR` to a directory before running the comparison.
+
+Image differences, missing references, and comparison errors are advisory only.
+The existing failures for missing required output or rendering errors remain
+blocking. Review flagged differences before accepting intentional changes;
+the check never rewrites the committed images. The comparison records Python,
+platform, rendering library and TeX versions. CI deliberately exercises the
+latest stable matplotlib rather than pinning it to the reference version, so
+dependency or platform changes may affect the report. Reproduce in a matching
+environment when investigating a difference; see the gallery regeneration
+instructions below.
+
 The usetex tests need a LaTeX installation and are skipped without one, so a
 run with no LaTeX can pass while testing less. Run `pytest -rs` to list every
 skipped test with its reason, and check that the usetex tests are not among

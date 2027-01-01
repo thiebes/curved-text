@@ -7,7 +7,9 @@ pandas, LaTeX with dvipng, the ``Stocks.csv`` sample data, which matplotlib
 3.5 does not ship, or the ``jacksboro_fault_dem.npz`` sample data) is missing,
 and its figure is skipped, unless the environment variable
 ``CURVED_TEXT_GALLERY_COMPLETE`` is set, as in the CI job that installs every
-one of them, where a skip would hide a figure from CI.
+one of them, where a skip would hide a figure from CI. With
+``--gallery-compare``, also report advisory differences from the checked-in
+gallery without rendering a second time.
 """
 # Developed with AI assistance under maintainer review; see the
 # "Development and AI use" section of the README.
@@ -52,7 +54,7 @@ def _examples_on_path(monkeypatch):
 
 
 @pytest.mark.parametrize("name", _load_example("generate_all").MODULES)
-def test_gallery_figure_draws(name, tmp_path):
+def test_gallery_figure_draws(name, tmp_path, gallery_report):
     # The scripts set rcParams such as the font size, which must not leak into
     # the other tests, and each writes its figure where it is told.
     try:
@@ -67,6 +69,8 @@ def test_gallery_figure_draws(name, tmp_path):
         pytest.skip(message)
     assert Path(path).parent == tmp_path
     assert Path(path).stat().st_size > 0
+    if gallery_report is not None:
+        gallery_report.record(Path(path), EXAMPLES / "images" / Path(path).name)
 
 
 def test_gallery_text_shades_are_legible():

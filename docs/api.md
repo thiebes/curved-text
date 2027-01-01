@@ -31,6 +31,13 @@ properties or family lists, so editing the returned object does not mutate the
 label. Global matplotlib settings that affect font resolution or TeX still
 apply as documented by matplotlib.
 
+With matplotlib 3.11 and later, `language` ranges use zero-based, half-open
+indices. When `parse_math=True`, the indices count math delimiters but count
+an escaped dollar sign (`\$`) in a plain run as a single character. For example,
+`language=[("en", 1, 2)]` applies to the `A` in `r"\$A"`. The original string
+returned by `get_text()` retains the backslash. When `parse_math=False`, ranges
+instead index the original string, so the `A` is at index 2.
+
 ### Migration from 0.9.x
 
 Previously, some inherited Text setters changed only the container, leaving the

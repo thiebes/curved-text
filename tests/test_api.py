@@ -5,6 +5,7 @@ import pickle
 import matplotlib.pyplot as plt
 import numpy as np
 import pytest
+from matplotlib.artist import ArtistInspector
 from matplotlib.font_manager import FontProperties
 from matplotlib.text import Text
 from matplotlib.transforms import IdentityTransform
@@ -32,6 +33,28 @@ def test_function_and_class_defaults_match():
     for name in list(function)[4:]:
         assert function[name].default == constructor[name].default
         assert function[name].kind == constructor[name].kind
+
+
+def test_wrapped_methods_document_the_actual_contract():
+    # Matplotlib discovers aliases from their leading docstring line. Keep
+    # those markers and the native signatures, without copying downstream
+    # documentation roles or describing fixed properties as freely mutable.
+    assert (ArtistInspector(CurvedText).get_aliases()
+            == ArtistInspector(Text).get_aliases())
+    for name in dir(CurvedText):
+        method = getattr(CurvedText, name)
+        if name.startswith("set_") and name in CurvedText.__dict__ and hasattr(
+                method, "__wrapped__"):
+            assert inspect.signature(method) == inspect.signature(getattr(Text, name))
+            doc = inspect.getdoc(method)
+            assert "during construction only" in doc
+            assert "ValueError" in doc
+            assert ":rc:" not in doc
+    for name in ("get_fontproperties", "get_font", "get_font_properties",
+                 "get_fontfamily", "get_family"):
+        method = getattr(CurvedText, name)
+        assert inspect.signature(method) == inspect.signature(getattr(Text, name))
+        assert "independent copy" in inspect.getdoc(method)
 
 
 @pytest.mark.parametrize("text,kwargs", [
@@ -132,6 +155,23 @@ def test_shaping_constructor_properties_roundtrip(ax):
     assert label.get_fontfeatures() == ("-kern",)
     assert label.get_language() == (("en", 0, 2),)
     np.testing.assert_array_equal(_image(ax), before)
+
+
+@pytest.mark.skipif(not hasattr(Text, "set_language"), reason="needs shaping support")
+@pytest.mark.parametrize("parse_math,index", [(True, 1), (False, 2)])
+def test_language_ranges_and_original_text(ax, parse_math, index):
+    text = r"\$б"
+    language = [("sr", index, index + 1)]
+    label = curved_text(ax, [0, 1], [0, 1], text, parse_math=parse_math,
+                        language=language)
+    assert label.get_text() == text
+    assert label.get_language() == tuple(language)
+    assert label._segments[-1].get_language() == "sr"
+    if parse_math:
+        with pytest.raises(ValueError, match="invalid language range"):
+            curved_text(ax, [0, 1], [0, 1], text, parse_math=True,
+                        language=[("sr", 2, 3)])
+        assert len(ax.texts) == 1
 
 
 def test_family_alias_input_is_copied(ax):

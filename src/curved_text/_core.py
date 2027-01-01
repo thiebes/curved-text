@@ -59,6 +59,14 @@ _FIXED_TEXT_PROPERTIES = frozenset({
 })
 
 
+def _text_method_doc(method, doc: str) -> str:
+    """Use our API contract, retaining the alias marker Matplotlib inspects."""
+    original = inspect.getdoc(method) or ""
+    if original.startswith("Alias for "):
+        return f"{original.splitlines()[0]}\n\n{doc}"
+    return doc
+
+
 def _fixed_setter(setter, prop):
     """Keep Text's constructor and property introspection working, but prevent
     changes to the container that cannot update its already-built segments."""
@@ -69,10 +77,14 @@ def _fixed_setter(setter, prop):
                              "remove and recreate the label to change it")
         return setter(self, *args, **kwargs)
 
+    set_property.__doc__ = _text_method_doc(
+        setter, f"Set the ``{prop}`` property during construction only.\n\n"
+        "Raises ``ValueError`` after creation; remove and recreate the label "
+        "to change this property.")
     return set_property
 
 
-def _copy_font_getter(getter):
+def _copy_font_getter(getter, value: str):
     """Do not expose a mutable font property of a constructed label."""
     @functools.wraps(getter)
     def get_property(self):
@@ -81,6 +93,8 @@ def _copy_font_getter(getter):
             return copy.deepcopy(value)
         return value
 
+    get_property.__doc__ = _text_method_doc(
+        getter, f"Return an independent copy of the label's {value}.")
     return get_property
 
 # Crowding slack and cap for the ``"curvature"`` mode, both as fractions of the
@@ -2106,8 +2120,13 @@ class CurvedText(mtext.Text):
         ``usetex``, apply to every glyph and every math run when the label is
         made. From matplotlib 3.11, ``fontfeatures`` and ``language`` apply to
         plain glyphs, their advances and their kerning outside usetex.
-        Language ranges count characters in the label, including math
-        delimiters. Each character has its own outline, so ligatures,
+        Language ranges use zero-based, half-open indices into the parsed
+        label: math delimiters count as characters, but when ``parse_math``
+        is true, an escaped dollar sign (``\\$``) in a plain run counts as
+        one character. These indices can therefore differ from indices into
+        the original string returned by ``get_text()``. When ``parse_math``
+        is false, ranges index the original string. Each character has its
+        own outline, so ligatures,
         contextual alternates and feature subranges are unsupported.
         ``color``, ``alpha``, ``path_effects``, ``snap``,
         ``sketch_params``, ``url``, ``gid``, and the clipping properties belong
@@ -2359,7 +2378,8 @@ class CurvedText(mtext.Text):
                          **kwargs)
         runs = (_split_runs(text) if self.get_parse_math()
                 else [_Run(False, text)])
-        # Language ranges index the whole label, including math delimiters.
+        # Language ranges index the parsed label: math delimiters are kept,
+        # and escaped dollars in plain runs have already been unescaped.
         # Resolve them before splitting plain runs into one-character texts.
         languages: list[str | None] | None = None
         if _LAYOUT_TAKES_FEATURES and not self.get_usetex():
@@ -2451,8 +2471,10 @@ class CurvedText(mtext.Text):
                 locals()[f"set_{_name}"] = _fixed_setter(_setter, _prop)
 
     for _name in ("fontproperties", "font", "font_properties", "fontfamily", "family"):
+        _value = ("font-family list" if _name in ("fontfamily", "family")
+                  else "font properties")
         locals()[f"get_{_name}"] = _copy_font_getter(
-            getattr(mtext.Text, f"get_{_name}"))
+            getattr(mtext.Text, f"get_{_name}"), _value)
 
     def _reject_fixed_updates(self, kwargs) -> None:
         if getattr(self, "_construction_complete", False):

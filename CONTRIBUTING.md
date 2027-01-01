@@ -3,6 +3,9 @@
 Bug reports, feature requests, and pull requests are welcome. By participating
 you agree to abide by the [Code of Conduct](CODE_OF_CONDUCT.md).
 
+See the [authorship policy](AUTHORSHIP.md) for how contributions are recognized
+and how software authorship is determined.
+
 ## Reporting issues
 
 Open an issue on the [issue tracker](https://github.com/thiebes/curved-text/issues).

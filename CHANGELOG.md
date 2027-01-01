@@ -3,6 +3,24 @@
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Changed
+
+- Stabilize the public API before 1.0.0 ([#104](https://github.com/thiebes/curved-text/issues/104)).
+  `get_text()` now returns the original label string. Text, font, and placement
+  setters (including aliases) raise `ValueError` after creation. Remove and
+  recreate a label to change these properties. Bulk updates reject fixed
+  properties before applying mutable ones; `update_from()` is unsupported.
+  Font getters return independent copies. The constructor rejects `position`
+  and nonfinite offsets, and reports the axes data transform even when passed
+  an ignored `transform` keyword. Appearance setters retain their behavior.
+
+### Fixed
+
+- Failed segment construction or callback registration no longer leaves a
+  partially constructed artist or registered unit callbacks on the axes.
+
 ## 0.9.3
 
 ### Added

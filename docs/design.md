@@ -307,9 +307,10 @@ All code lives in `src/curved_text/_core.py`.
   (`_placement_key`) is unchanged: the renderer, its resolution, the curve's
   position on the canvas, and each segment's text, font, and usetex setting.
   A legend measuring the label right after its draw therefore does not place
-  it again, and every draw places afresh. The container's own `Text`, a single
-  space at the curve's first finite point, takes no part, since its extent is
-  that one point. The box casing counts by its band, half its line width beyond
+  it again, and every draw places afresh. The container's own `Text` stores the
+  original string at the curve's first finite point for introspection. Its
+  native text layout takes no part: the label's extent is computed from its
+  placed segments. The box casing counts by its band, half its line width beyond
   its centerline on every side, which also covers its round caps. Each
   segment reports an empty extent, so a legend, which measures
   every text in the axes, counts each label once and never at a segment's

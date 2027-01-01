@@ -95,11 +95,8 @@ def test_seaborn_gallery_font_is_reproducible(tmp_path, monkeypatch):
         result = real_save(fig, path)
         texts = [text for text in fig.findobj(match=Text) if text.get_text()]
         assert "index level" in {text.get_text() for text in texts}
-        # CurvedText's container has placeholder text; the rendered glyphs
-        # are its private segments, not separate children of the axes.
         labels = [text for text in texts if isinstance(text, CurvedText)]
-        assert {"".join(glyph.get_text() for glyph in label._segments)
-                for label in labels} == {"NASDAQ Composite", "S&P 500"}
+        assert {label.get_text() for label in labels} == {"NASDAQ Composite", "S&P 500"}
         for text in texts + [glyph for label in labels for glyph in label._segments]:
             resolved = findfont(text.get_fontproperties(), fallback_to_default=False)
             assert FontProperties(fname=resolved).get_name() == "DejaVu Sans"

@@ -24,7 +24,9 @@ import matplotlib.font_manager as font_manager
 import matplotlib.lines as mlines
 import matplotlib.text as mtext
 import numpy as np
+from matplotlib.axes import Axes
 from matplotlib.backends.backend_agg import RendererAgg
+from matplotlib.figure import SubFigure
 from matplotlib.patheffects import PathEffectRenderer
 from matplotlib.path import Path
 from matplotlib.texmanager import TexManager
@@ -32,9 +34,8 @@ from matplotlib.textpath import TextToPath
 from matplotlib.transforms import Bbox, IdentityTransform
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterator, Sequence
 
-    from matplotlib.axes import Axes
     from matplotlib.cbook import CallbackRegistry
     from numpy.typing import ArrayLike
 
@@ -1442,6 +1443,31 @@ def _prefetch_stable_tex_group(keys: list[_TexRunKey]) -> None:
             _prefetch_tex_group([key])
 
 
+def _tex_labels_in_draw_order(parent, *, saving: bool) -> Iterator[CurvedText]:
+    """Traverse standard figure/subfigure/axes containers in stable zorder.
+
+    Inset axes are children of their axes rather than separate figure axes.
+    Only visit visible, participating containers and labels, as matplotlib's
+    draw does. No draw list or artist references are kept between calls.
+    """
+    children = (child for child in parent.get_children()
+                if isinstance(child, (Axes, SubFigure, CurvedText)))
+    try:
+        ordered = sorted(children, key=lambda artist: artist.get_zorder())
+    except Exception:
+        # A malformed artist order must not break an independent measurement.
+        return
+    for child in ordered:
+        if not child.get_visible():
+            continue
+        if child.get_animated() and (not saving or not isinstance(parent, Axes)):
+            continue
+        if isinstance(child, CurvedText):
+            yield child
+        else:
+            yield from _tex_labels_in_draw_order(child, saving=saving)
+
+
 def _tex_run_source(chars: str) -> str:
     """The TeX source that typesets the plain run ``chars`` in one pass.
 
@@ -2584,6 +2610,13 @@ class CurvedText(mtext.Text):
         if self._curve_floats is None:
             self._curve_floats = (_axis_floats(axes.xaxis, self._cx),
                                   _axis_floats(axes.yaxis, self._cy))
+        return self._curve_px_from_floats()
+
+    def _curve_px_from_floats(self) -> np.ndarray | None:
+        """Transform an already converted curve, without converting units."""
+        axes = self.axes
+        if axes is None or self._curve_floats is None:
+            return None
         x, y = self._curve_floats
         return axes.transData.transform(np.column_stack(
             [_gaps_outside_domain(axes.get_xscale(), x),
@@ -2802,10 +2835,65 @@ class CurvedText(mtext.Text):
             for seg in self._segments
             if isinstance(seg, _PlainGlyph) and seg.get_usetex()))
 
+    def _tex_working_set(self, current: list[_TexRunKey],
+                         config: tuple[str, ...]) -> list[_TexRunKey]:
+        """The cache-sized draw-order window containing this label.
+
+        Count distinct runs within each window, keeping a label together and
+        allowing a repeated run to occur in more than one window. Use only
+        drawable peers with available converted coordinates, not merely
+        artists whose visible flag is set.
+        """
+        fig = self.figure
+        while fig is not None and fig.figure is not fig:
+            fig = fig.figure
+        if fig is None:
+            return current
+        saving = fig.canvas.is_saving() if fig.canvas is not None else False
+        if not self.get_visible() or (self.get_animated() and not saving):
+            return current  # explicitly measured or drawn outside the tree
+
+        window: dict[_TexRunKey, None] = {}
+        contains_self = False
+        for label in _tex_labels_in_draw_order(fig, saving=saving):
+            if label is self:
+                keys = current  # placement has already found a valid stretch
+            else:
+                try:
+                    keys = label._tex_run_keys(config)
+                    if not keys or any(not math.isfinite(key.size) for key in keys):
+                        continue
+                    curve = label._curve_px_from_floats()
+                    if (curve is None or
+                            _stretch_at(curve, label._pos, label._anchor) is None):
+                        continue
+                except Exception:
+                    # Geometry inspection is speculative, including custom
+                    # transforms. Defer that peer's failure to its own draw.
+                    continue
+            if len(keys) > _TEX_RUN_CACHE_SIZE:
+                # An oversized label uses ordinary placement. Don't prefetch
+                # across it: it may evict every preceding cached layout.
+                if contains_self:
+                    break
+                window.clear()
+                continue
+            extra = sum(key not in window for key in keys)
+            if len(window) + extra > _TEX_RUN_CACHE_SIZE:
+                if contains_self:
+                    break
+                window.clear()
+            window.update(dict.fromkeys(keys))
+            if label is self:
+                contains_self = True
+        # A label measured directly might not participate in the draw tree.
+        return list(window) if contains_self else current
+
     def _prefetch_tex_runs(self) -> None:
-        """For a cold run, find its stable-size group among all visible labels
-        in the figure, independent of zorder and current cache membership.
-        Historical batches admit only missing layouts relevant to this figure.
+        """Find the cold label's stable, cache-sized draw-order window.
+
+        Historical batches admit only missing layouts relevant to that
+        window, even when their original rows are interleaved in this figure.
         A warm draw never walks the figure, and no artists are cached.
 
         Custom preambles may define global state that differs between separate
@@ -2821,6 +2909,11 @@ class CurvedText(mtext.Text):
         if (len(saved) == len(current) or len(current) > _TEX_RUN_CACHE_SIZE
                 or any(not math.isfinite(key.size) for key in current)):
             return
+        if all(not _tex_run_can_pair(key.chars) or _tex_run_on_disk(key)
+               for key in current if key not in saved):
+            # There is no cold pairable job to batch. Avoid probing geometry
+            # for a figure whose standalone files can be read directly.
+            return
 
         def save_current():
             # A label can straddle batches or sizes. Preserve its runs locally
@@ -2828,26 +2921,15 @@ class CurvedText(mtext.Text):
             saved.update((key, _tex_run_cache[key]) for key in current
                          if key in _tex_run_cache)
 
-        fig = self.figure
-        # Figure and SubFigure both have an axes list; the root owns all axes.
-        while fig is not None and fig.figure is not fig:
-            fig = fig.figure
-        peers: dict[_TexRunKey, None] = {}
-        if fig is not None:
-            for ax in fig.axes:
-                if not ax.get_visible() or not ax.figure.get_visible():
-                    continue
-                for label in ax.texts:
-                    if isinstance(label, CurvedText) and label.get_visible():
-                        # An invalid size on an undrawn curve must not fail
-                        # speculative grouping (e.g. int(NaN) below).
-                        peers.update(dict.fromkeys(
-                            key for key in label._tex_run_keys(config)
-                            if math.isfinite(key.size)))
-        # Keep figure/axes insertion order even when a later label is
-        # drawn first. A label measured directly might not be in the list.
-        peers.update(dict.fromkeys(current))
+        peers = self._tex_working_set(current, config)
         active = set(peers)
+        # The whole window fits in the cache. Promote its resident rows
+        # before admitting any cold ones, so unrelated rows are evicted first
+        # even when this window's runs come from multiple historical batches.
+        for key in peers:
+            if key in _tex_run_cache:
+                _tex_run_cache.move_to_end(key)
+
         for key in current:
             if key not in saved:
                 if not _tex_run_can_pair(key.chars):

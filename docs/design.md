@@ -778,24 +778,34 @@ plain-text runs, and the last puts the `valign` lines on the drawn font.
   The run sits in an `\mbox`, so a long run stays on one line instead of
   breaking where matplotlib's LaTeX paragraph ends.
 - **Batching cold runs.** When a label needs a run not in the in-memory
-  cache, it gathers plain run keys from all visible curved-text labels in its
-  figure, excluding non-finite sizes (which are left to ordinary placement).
-  It first looks for a recent batch containing the required run. Otherwise,
-  stable figure/axes insertion order, independent of zorder and cache hits,
-  defines groups at each font size. Groups are bounded by the layout cache
-  capacity and TeX's page limits; only groups needed by the current label
-  are loaded. Each run occupies its own left-aligned horizontal box in a
-  vertical box, between separator rules. The DVI reader and matplotlib's
-  own glyph extraction recover the rows, preserving the original x positions
-  and normalizing their baselines. If a row cannot be split safely, it is
-  retried alone; a failed batch is divided until the erroneous run is
-  isolated, so a sibling's error (including a failure to hash its TeX source
-  during a speculative disk-cache lookup) is reported only when that sibling
-  is measured. A nonempty user preamble retains separate runs: TeX commands can
-  define document-global state, so sharing a document could change their
-  meaning. Math runs and the font-line probes keep their existing behavior.
-  An existing standalone DVI file is reused rather than recompiled as part
-  of a new batch. A warm draw never gathers runs from peers.
+  cache, it finds its cache-sized window in the figure's draw order. The
+  standard figure, subfigure and axes containers are traversed in stable
+  zorder. Only visible labels with a drawable display-space stretch and
+  finite font sizes participate. Speculative geometry checks use existing
+  converted coordinates without converting another label's units or measuring
+  its text; unavailable or invalid geometry is left to ordinary placement.
+  Windows hold at most 1024 distinct run keys, keep each label together, and
+  allow the same run in successive windows. Oversized labels use ordinary
+  placement without prefetching across them. When all missing runs already
+  have standalone DVI files or cannot be paired, ordinary placement reads
+  them directly without planning a window. Current-window resident layouts
+  are promoted in the LRU before admitting missing layouts.
+  Within a window, the renderer first looks for a recent batch containing a
+  required run. Otherwise, stable draw order defines groups at each font
+  size; the groups are bounded by TeX's page limits. Only groups needed by
+  the current label are loaded. Each run occupies its own left-aligned
+  horizontal box in a vertical box, between separator rules. The DVI reader
+  and matplotlib's own glyph extraction recover the rows, preserving the
+  original x positions and normalizing their baselines. If a row cannot be
+  split safely, it is retried alone; a failed batch is divided until the
+  erroneous run is isolated, so a sibling's error (including a failure to
+  hash its TeX source during a speculative disk-cache lookup) is reported
+  only when that sibling is measured. A nonempty user preamble retains
+  separate runs: TeX commands can define document-global state, so sharing a
+  document could change their meaning. Math runs and the font-line probes
+  keep their existing behavior. An existing standalone DVI file is reused
+  rather than recompiled as part of a new batch. A draw with all its
+  layouts in memory never gathers runs from peers.
 - **Cache.** Runs are cached per run, size, and the rcParams matplotlib's
   `TexManager` writes the LaTeX preamble (the LaTeX setup commands that come
   before the text) from: the user's preamble, `font.family`, and each family's
@@ -812,15 +822,17 @@ plain-text runs, and the last puts the `valign` lines on the drawn font.
   figures, renderers, or artists. An evicted run can recover its layout by
   reading its existing batch DVI, even if its former peers are no longer in
   the figure. The reader traverses the page but reconstructs and admits only
-  missing rows relevant to the current figure (or just the requested row
-  without figure context). Relevant resident rows are promoted in the LRU
-  before recovered rows are inserted, so restoring a batch does not evict its
-  warm peers. A partial recovery preserves the recorded membership of other
-  rows. If that history is unavailable, the stable group or the group excluding
+  missing rows relevant to the current draw-order window (or just the
+  requested row without figure context). This protects all of the window's
+  warm rows, even if its labels come from interleaved historical batches.
+  The window is computed on demand; no artist references or draw plan are
+  retained between calls. A partial recovery preserves the recorded membership
+  of other rows. If that history is unavailable, the stable group or the group excluding
   existing standalone DVIs can locate its earlier batch on disk
   regardless of which layouts are currently cached. A different collection
-  of labels or an older batch beyond the history can still require a new
-  job; there is no additional persistent cache beyond matplotlib's DVI files.
+  or order of labels or an older batch beyond the history can still require
+  a new job; there is no additional persistent cache beyond matplotlib's
+  DVI files.
 - **Ligatures and characters that cannot be paired.** TeX fonts join pairs such
   as `fi`, `--`, and ` `` ` into one glyph, which would leave two characters
   with one item; an empty group between such a pair keeps them apart

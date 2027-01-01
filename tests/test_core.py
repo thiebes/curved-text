@@ -3179,7 +3179,9 @@ def test_usetex_batch_dvi_reused_after_layout_eviction(monkeypatch, forget_histo
 
 
 @needs_latex
-def test_usetex_history_does_not_evict_small_figures_working_set(monkeypatch):
+@pytest.mark.parametrize("keep_undrawn", [False, True])
+def test_usetex_history_does_not_evict_small_figures_working_set(monkeypatch,
+                                                               keep_undrawn):
     # Three historical groups fill the entire cache individually. The new
     # figure only needs one run from each, so all of its runs fit comfortably.
     monkeypatch.setattr(_core, "_TEX_RUN_CACHE_SIZE", 4)
@@ -3208,6 +3210,12 @@ def test_usetex_history_does_not_evict_small_figures_working_set(monkeypatch):
     for i, group in enumerate(groups):
         curved_text(ax, [0, 1], [i / 3, i / 3], group[0].chars,
                     usetex=True, fontsize=12)
+        if keep_undrawn:
+            # Visible labels with no drawable stretch must not cause their
+            # historical rows to be admitted to the small working set.
+            for key in group[1:]:
+                curved_text(ax, [0, 0], [i / 3, i / 3], key.chars,
+                            usetex=True, fontsize=12)
     try:
         _draw(fig)
         assert not any(suffix in source for source in jobs)
@@ -3243,7 +3251,7 @@ def test_usetex_history_does_not_evict_small_figures_working_set(monkeypatch):
 
 
 @needs_latex
-def test_usetex_batch_is_independent_of_draw_order(monkeypatch):
+def test_usetex_batch_follows_draw_order(monkeypatch):
     monkeypatch.setattr(_core, "_tex_run_cache", _core.OrderedDict())
     monkeypatch.setattr(_core, "_tex_batch_history", _core.OrderedDict())
     jobs = _record_latex_jobs(monkeypatch)
@@ -3257,8 +3265,121 @@ def test_usetex_batch_is_independent_of_draw_order(monkeypatch):
     try:
         _draw(fig)
         assert [source for source in jobs if suffix in source] == [
-            _core._tex_batch_source(texts)]
+            _core._tex_batch_source(texts[::-1])]
         assert len(_core._tex_run_cache) == len(texts)
+    finally:
+        plt.close(fig)
+
+
+@needs_latex
+def test_usetex_interleaved_historical_batches_use_bounded_windows(monkeypatch):
+    cap = 8
+    monkeypatch.setattr(_core, "_TEX_RUN_CACHE_SIZE", cap)
+    monkeypatch.setattr(_core, "_tex_run_cache", _core.OrderedDict())
+    monkeypatch.setattr(_core, "_tex_batch_history", _core.OrderedDict())
+    suffix = f"{uuid.uuid4().int % 10**12:012d}"
+    config = _core._tex_config()
+    groups = [tuple(_core._TexRunKey(f"interleave {i} row {j} {suffix}", 12.0, config)
+                    for j in range(cap)) for i in range(3)]
+    for group in groups:
+        _core._prefetch_tex_group(list(group))
+
+    actual = _core._typeset_tex_batch
+    recoveries = []
+
+    def recording(keys, *, wanted=None):
+        recoveries.append((tuple(keys), wanted))
+        return actual(keys, wanted=wanted)
+
+    monkeypatch.setattr(_core, "_typeset_tex_batch", recording)
+    jobs = _record_latex_jobs(monkeypatch)
+    fig, ax = plt.subplots()
+    ax.set_axis_off()
+    labels = []
+    for i, group in enumerate(groups):
+        for j, key in enumerate(group):
+            labels.append(curved_text(
+                ax, [0, 1], [(i * cap + j) / (3 * cap)] * 2, key.chars,
+                usetex=True, fontsize=12, zorder=j * len(groups) + i + 1))
+    try:
+        order = sorted(labels, key=lambda label: label.get_zorder())
+        for start in range(0, len(order), cap):
+            window = [label._tex_run_keys(config)[0]
+                      for label in order[start:start + cap]]
+            for label in order[start:start + cap]:
+                assert label._tex_working_set(
+                    label._tex_run_keys(config), config) == window
+
+        _draw(fig)
+        assert not any(suffix in source for source in jobs)
+        before = np.asarray(fig.canvas.buffer_rgba()).copy()
+        for _ in range(2):
+            recoveries.clear()
+            jobs.clear()
+            _draw(fig)
+            assert not jobs
+            # Three windows can each read at most three historical pages.
+            # Previously every one of the 24 labels decoded all eight rows.
+            assert len(recoveries) <= 9
+            assert all(wanted is not None for _, wanted in recoveries)
+            assert sum(len(wanted) for _, wanted in recoveries) <= len(labels)
+            assert len(_core._tex_run_cache) <= cap
+            np.testing.assert_array_equal(fig.canvas.buffer_rgba(), before)
+    finally:
+        plt.close(fig)
+
+
+def test_usetex_working_windows_follow_axes_order_and_repeated_runs(monkeypatch):
+    # No TeX needed to exercise planning. Axes zorder determines which
+    # container draws first, labels follow their respective zorders.
+    monkeypatch.setattr(_core, "_TEX_RUN_CACHE_SIZE", 3)
+    fig, axes = plt.subplots(1, 2)
+    axes[0].set_zorder(2)
+    axes[1].set_zorder(1)
+    first, second = axes[1], axes[0]
+    second.set_xscale("log")
+    labels = []
+    for ax, chars, order in [(first, "b", 2), (first, "a", 1),
+                             (first, "c", 3), (second, "d", 1),
+                             (second, "a", 2), (second, "e", 3)]:
+        x = [1, 2] if ax is second else [0, 1]
+        labels.append(curved_text(ax, x, [0, 1], chars,
+                                  usetex=True, fontsize=12, zorder=order))
+    # A degenerate peer and a log-domain gap peer do not participate even
+    # with visible=True.
+    curved_text(second, [1, 1], [0, 0], "degenerate", usetex=True)
+    curved_text(second, [-2, -1], [0, 1], "log gap", usetex=True)
+    try:
+        config = _core._tex_config()
+        windows = [[k.chars for k in label._tex_working_set(
+            label._tex_run_keys(config), config)] for label in labels]
+        assert windows == [["a", "b", "c"]] * 3 + [["d", "a", "e"]] * 3
+    finally:
+        plt.close(fig)
+
+
+def test_usetex_working_window_visits_insets_but_skips_hidden_subfigures(monkeypatch):
+    monkeypatch.setattr(_core, "_TEX_RUN_CACHE_SIZE", 5)
+    fig = plt.figure()
+    shown, hidden = fig.subfigures(1, 2)
+    ax = shown.subplots()
+    inset = ax.inset_axes([0.1, 0.1, 0.5, 0.5], zorder=3)
+    hidden_ax = hidden.subplots()
+    hidden.set_visible(False)
+    lower = curved_text(ax, [0, 1], [0, 1], "lower", usetex=True, zorder=1)
+    upper = curved_text(ax, [0, 1], [0, 1], "upper", usetex=True, zorder=4)
+    inner = curved_text(inset, [0, 1], [0, 1], "inner", usetex=True)
+    curved_text(hidden_ax, [0, 1], [0, 1], "hidden", usetex=True)
+    unknown = curved_text(ax, [0, 1], [0, 1], "unknown units", usetex=True)
+    unknown._curve_floats = None  # ordinary placement must convert these
+    monkeypatch.setattr(unknown, "_curve_px", lambda: pytest.fail(
+        "speculation must not convert another artist's units"))
+    try:
+        config = _core._tex_config()
+        for label in (lower, inner, upper):
+            keys = label._tex_working_set(label._tex_run_keys(config), config)
+            assert [key.chars for key in keys] == ["lower", "inner", "upper"]
+        assert unknown._curve_floats is None
     finally:
         plt.close(fig)
 
@@ -3271,8 +3392,7 @@ def test_usetex_batch_ignores_invalid_unrendered_peer(monkeypatch):
     ax.set_axis_off()
     good = curved_text(ax, [0, 1], [0, 1], "valid surrogate sibling",
                        usetex=True)
-    # A degenerate curve is never drawn. get_basefile nevertheless attempts
-    # to encode its source during speculative lookup.
+    # A degenerate curve is never drawn, even if its TeX source is invalid.
     invalid = "invalid \udcff"
     bad = curved_text(ax, [0, 0], [0, 0], invalid, usetex=True)
     try:
@@ -3287,6 +3407,14 @@ def test_usetex_batch_ignores_invalid_unrendered_peer(monkeypatch):
         # The same invalid string on a drawable curve still reports its own
         # encoding error when actually measured.
         bad = curved_text(ax, [0, 1], [0, 1], invalid, usetex=True)
+        # A drawable malformed peer still cannot fail another label's
+        # speculative disk lookup or batch preparation.
+        _core._tex_run_cache.clear()
+        _core._tex_batch_history.clear()
+        suffix = f"{uuid.uuid4().int % 10**12:012d}"
+        fresh = curved_text(ax, [0, 1], [1, 0], f"fresh valid {suffix}",
+                            usetex=True)
+        assert fresh.get_window_extent(renderer).width > 0
         with pytest.raises(UnicodeEncodeError):
             bad.get_window_extent(renderer)
     finally:

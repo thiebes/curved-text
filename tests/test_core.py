@@ -2409,9 +2409,9 @@ def test_legend_measures_the_label_without_placing_it_again(monkeypatch):
     place = CurvedText._place_on_curve
     measure = CurvedText.get_window_extent
 
-    def counting_place(self, renderer, curve_px):
+    def counting_place(self, renderer, curve_px, **kwargs):
         placements.append(self)
-        return place(self, renderer, curve_px)
+        return place(self, renderer, curve_px, **kwargs)
 
     def counting_measure(self, renderer=None, dpi=None):
         measurements.append(self)
@@ -3027,7 +3027,8 @@ def test_usetex_batches_cold_runs_across_axes(monkeypatch):
         # The same drawing without prefetching must be bit-identical.
         _core._tex_run_cache.clear()
         _core._tex_batch_history.clear()
-        monkeypatch.setattr(CurvedText, "_prefetch_tex_runs", lambda self: None)
+        monkeypatch.setattr(CurvedText, "_prefetch_tex_runs",
+                            lambda self, **kwargs: None)
         _draw(fig)
         np.testing.assert_array_equal(fig.canvas.buffer_rgba(), before)
     finally:
@@ -3325,6 +3326,115 @@ def test_usetex_interleaved_historical_batches_use_bounded_windows(monkeypatch):
             assert sum(len(wanted) for _, wanted in recoveries) <= len(labels)
             assert len(_core._tex_run_cache) <= cap
             np.testing.assert_array_equal(fig.canvas.buffer_rgba(), before)
+    finally:
+        plt.close(fig)
+
+
+@needs_latex
+@pytest.mark.parametrize("historical", [True, False])
+def test_usetex_constrained_layout_uses_measurement_windows(monkeypatch, historical):
+    # The insertion order interleaves three old batches, but zorder groups
+    # their runs together. Layout visits the bbox extras in insertion order;
+    # drawing visits zorder. With the wrong window, every group transition
+    # evicts runs needed by the very next bounding-box measurement.
+    cap = 8
+    monkeypatch.setattr(_core, "_TEX_RUN_CACHE_SIZE", cap)
+    monkeypatch.setattr(_core, "_tex_run_cache", _core.OrderedDict())
+    monkeypatch.setattr(_core, "_tex_batch_history", _core.OrderedDict())
+    suffix = f"{uuid.uuid4().int % 10**12:012d}"
+    config = _core._tex_config()
+    groups = [tuple(_core._TexRunKey(f"layout {i} row {j} {suffix}", 12.0, config)
+                    for j in range(cap)) for i in range(3)]
+    if historical:
+        for group in groups:
+            _core._prefetch_tex_group(list(group))
+
+    actual = _core._typeset_tex_batch
+    recoveries = []
+
+    def recording(keys, *, wanted=None):
+        recoveries.append((tuple(keys), wanted))
+        return actual(keys, wanted=wanted)
+
+    monkeypatch.setattr(_core, "_typeset_tex_batch", recording)
+    jobs = _record_latex_jobs(monkeypatch)
+    fig, ax = plt.subplots(constrained_layout=True)
+    ax.set_axis_off()
+    labels = []
+    for j in range(cap):
+        for i, group in enumerate(groups):
+            labels.append(curved_text(
+                ax, [0.1, 0.9], [(i * cap + j) / (3 * cap)] * 2, group[j].chars,
+                usetex=True, fontsize=12, clip_on=False, zorder=i * cap + j + 1))
+    try:
+        # Exercise the actual Matplotlib bbox traversal before drawing. The
+        # three insertion-order windows need at most three old pages each.
+        assert [a for a in ax.get_default_bbox_extra_artists()
+                if isinstance(a, CurvedText)] == labels
+        ax.get_tightbbox(fig.canvas.get_renderer())
+        label_jobs = [source for source in jobs if suffix in source]
+        if historical:
+            assert not label_jobs
+            assert len(recoveries) <= 9
+            assert all(wanted is not None for _, wanted in recoveries)
+            assert sum(len(wanted) for _, wanted in recoveries) <= len(labels)
+        else:
+            # Cold layout must still batch: one new job per insertion-order
+            # window, not per label. Drawing can reuse these historical pages.
+            windows = [tuple(label._tex_run_keys(config)[0]
+                             for label in labels[start:start + cap])
+                       for start in range(0, len(labels), cap)]
+            assert label_jobs == [_core._tex_batch_source([k.chars for k in window])
+                                  for window in windows]
+            assert recoveries == [(window, None) for window in windows]
+        assert len(_core._tex_run_cache) <= cap
+
+        # A complete constrained-layout draw can measure artists twice before
+        # drawing. Neither phase may repeatedly read other windows' rows.
+        recoveries.clear()
+        jobs.clear()
+        _draw(fig)
+        assert not any(suffix in source for source in jobs)
+        before = np.asarray(fig.canvas.buffer_rgba()).copy()
+        for _ in range(2):
+            recoveries.clear()
+            jobs.clear()
+            _draw(fig)
+            assert not jobs
+            assert len(recoveries) <= 3 * 9
+            assert all(wanted is not None for _, wanted in recoveries)
+            assert sum(len(wanted) for _, wanted in recoveries) <= 3 * len(labels)
+            assert len(_core._tex_run_cache) <= cap
+            np.testing.assert_array_equal(fig.canvas.buffer_rgba(), before)
+    finally:
+        plt.close(fig)
+
+
+def test_usetex_measurement_windows_exclude_nonparticipating_artists(monkeypatch):
+    monkeypatch.setattr(_core, "_TEX_RUN_CACHE_SIZE", 3)
+    fig, ax = plt.subplots()
+    labels = []
+    for i, chars in enumerate(("first", "clipped", "excluded", "second", "third")):
+        label = curved_text(ax, [0, 1], [0, 1], chars, usetex=True,
+                            clip_on=(chars == "clipped"), zorder=5 - i)
+        if chars == "excluded":
+            label.set_in_layout(False)
+        labels.append(label)
+    try:
+        config = _core._tex_config()
+        first, clipped, excluded, second, third = labels
+        assert [a for a in ax.get_default_bbox_extra_artists()
+                if isinstance(a, CurvedText)] == [first, second, third]
+        for label in (first, second, third):
+            keys = label._tex_working_set(label._tex_run_keys(config), config,
+                                          measuring=True)
+            assert [key.chars for key in keys] == ["first", "second", "third"]
+        # Explicit measurements of excluded labels still batch in insertion
+        # order, without measuring any peers or depending on their zorders.
+        for label in (clipped, excluded):
+            keys = label._tex_working_set(label._tex_run_keys(config), config,
+                                          measuring=True)
+            assert [key.chars for key in keys] == ["first", "clipped", "excluded"]
     finally:
         plt.close(fig)
 

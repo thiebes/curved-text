@@ -1468,6 +1468,35 @@ def _tex_labels_in_draw_order(parent, *, saving: bool) -> Iterator[CurvedText]:
             yield from _tex_labels_in_draw_order(child, saving=saving)
 
 
+def _tex_labels_in_measurement_order(parent, *, bbox_only: bool
+                                     ) -> Iterator[CurvedText]:
+    """Traverse bounding-box participants in layout order, not zorder.
+
+    Figure and subfigure layout visits subfigures before local axes. Within
+    an axes, use matplotlib's own default list (including inset axes), in
+    the order in which get_tightbbox measures it. A direct measurement of
+    an artist outside that list instead uses the unsorted visible children.
+    No bounding boxes of peers are measured here.
+    """
+    try:
+        children = (parent.get_default_bbox_extra_artists()
+                    if isinstance(parent, Axes) and bbox_only
+                    else parent.get_children())
+    except Exception:
+        # A custom artist or axes must not prevent an independent measurement.
+        return
+    if not isinstance(parent, Axes):
+        children = [child for child in children if isinstance(child, SubFigure)] + [
+            child for child in children if isinstance(child, Axes)]
+    for child in children:
+        if not child.get_visible():
+            continue
+        if isinstance(child, CurvedText):
+            yield child
+        elif isinstance(child, (Axes, SubFigure)):
+            yield from _tex_labels_in_measurement_order(child, bbox_only=bbox_only)
+
+
 def _tex_run_source(chars: str) -> str:
     """The TeX source that typesets the plain run ``chars`` in one pass.
 
@@ -2575,11 +2604,12 @@ class CurvedText(mtext.Text):
         curve_px = self._curve_px()
         key = self._placement_key(renderer, curve_px)
         if key != self._placed_key:
-            self._place(renderer, curve_px, key)
+            self._place(renderer, curve_px, key, measuring=True)
         return self._placement
 
     def _place(self, renderer, curve_px: np.ndarray | None = None,
-               key: tuple | None = None) -> _Placement | None:
+               key: tuple | None = None, *,
+               measuring: bool = False) -> _Placement | None:
         """Place the label for ``renderer`` (:meth:`_place_on_curve`), keep the
         placement with its key, which voids what was measured from the last,
         and return it. The segments are not touched: a draw gives them their
@@ -2588,7 +2618,8 @@ class CurvedText(mtext.Text):
             curve_px = self._curve_px()
         if key is None:
             key = self._placement_key(renderer, curve_px)
-        self._placement = self._place_on_curve(renderer, curve_px)
+        self._placement = self._place_on_curve(renderer, curve_px,
+                                               measuring=measuring)
         self._placed_key = key
         self._extent_cache = None
         self._glyph_box_cache = None
@@ -2675,6 +2706,10 @@ class CurvedText(mtext.Text):
         if self._glyph_box_cache is None:
             boxes = []
             if self._placement is not None:
+                # A draw may have left a valid placement but evicted this
+                # label's TeX layouts before layout measures its outlines.
+                # Recover in measurement order even without a new placement.
+                self._prefetch_tex_runs(measuring=True)
                 for seg, place in zip(self._segments, self._placement.segments):
                     path = seg._placed_path(renderer, place)
                     if path is not None:
@@ -2836,8 +2871,9 @@ class CurvedText(mtext.Text):
             if isinstance(seg, _PlainGlyph) and seg.get_usetex()))
 
     def _tex_working_set(self, current: list[_TexRunKey],
-                         config: tuple[str, ...]) -> list[_TexRunKey]:
-        """The cache-sized draw-order window containing this label.
+                         config: tuple[str, ...], *,
+                         measuring: bool = False) -> list[_TexRunKey]:
+        """The cache-sized placement-order window containing this label.
 
         Count distinct runs within each window, keeping a label together and
         allowing a repeated run to occur in more than one window. Use only
@@ -2850,12 +2886,26 @@ class CurvedText(mtext.Text):
         if fig is None:
             return current
         saving = fig.canvas.is_saving() if fig.canvas is not None else False
-        if not self.get_visible() or (self.get_animated() and not saving):
+        if not self.get_visible() or (not measuring and self.get_animated()
+                                      and not saving):
             return current  # explicitly measured or drawn outside the tree
 
+        if measuring:
+            # Layout uses the default bbox-extra list, not the draw list.
+            # An explicitly measured clipped or out-of-layout label may not
+            # be on that list; preserve batching for such calls using the
+            # visible insertion order instead.
+            try:
+                bbox_only = (self.axes is not None and
+                             self in self.axes.get_default_bbox_extra_artists())
+            except Exception:
+                return current
+            labels = _tex_labels_in_measurement_order(fig, bbox_only=bbox_only)
+        else:
+            labels = _tex_labels_in_draw_order(fig, saving=saving)
         window: dict[_TexRunKey, None] = {}
         contains_self = False
-        for label in _tex_labels_in_draw_order(fig, saving=saving):
+        for label in labels:
             if label is self:
                 keys = current  # placement has already found a valid stretch
             else:
@@ -2889,8 +2939,8 @@ class CurvedText(mtext.Text):
         # A label measured directly might not participate in the draw tree.
         return list(window) if contains_self else current
 
-    def _prefetch_tex_runs(self) -> None:
-        """Find the cold label's stable, cache-sized draw-order window.
+    def _prefetch_tex_runs(self, *, measuring: bool = False) -> None:
+        """Find the cold label's stable, cache-sized placement-order window.
 
         Historical batches admit only missing layouts relevant to that
         window, even when their original rows are interleaved in this figure.
@@ -2921,7 +2971,7 @@ class CurvedText(mtext.Text):
             saved.update((key, _tex_run_cache[key]) for key in current
                          if key in _tex_run_cache)
 
-        peers = self._tex_working_set(current, config)
+        peers = self._tex_working_set(current, config, measuring=measuring)
         active = set(peers)
         # The whole window fits in the cache. Promote its resident rows
         # before admitting any cold ones, so unrelated rows are evicted first
@@ -2956,8 +3006,8 @@ class CurvedText(mtext.Text):
         for key, layout in saved.items():
             _remember_tex_run(key, layout)
 
-    def _place_on_curve(self, renderer, curve_px: np.ndarray | None
-                        ) -> _Placement | None:
+    def _place_on_curve(self, renderer, curve_px: np.ndarray | None, *,
+                        measuring: bool = False) -> _Placement | None:
         """Place every segment and the casing along the curve, given in display
         pixels as ``curve_px``, for this renderer: the label's whole layout,
         recomputed on every draw. Returns the placement, which it leaves for
@@ -2975,7 +3025,7 @@ class CurvedText(mtext.Text):
         if stretch is None:
             return None
         points, s_anchor = stretch
-        self._prefetch_tex_runs()
+        self._prefetch_tex_runs(measuring=measuring)
         sizes = [t._size_px(renderer) for t in self._segments]
         widths = [width for width, _ in sizes]
         heights = [height for _, height in sizes]

@@ -778,9 +778,15 @@ plain-text runs, and the last puts the `valign` lines on the drawn font.
   The run sits in an `\mbox`, so a long run stays on one line instead of
   breaking where matplotlib's LaTeX paragraph ends.
 - **Batching cold runs.** When a label needs a run not in the in-memory
-  cache, it finds its cache-sized window in the figure's draw order. The
-  standard figure, subfigure and axes containers are traversed in stable
-  zorder. Only visible labels with a drawable display-space stretch and
+  cache, it finds its cache-sized window in the figure's placement order.
+  The standard figure, subfigure and axes containers are traversed in
+  stable zorder for drawing. Bounding-box measurement instead follows matplotlib's
+  default bbox-extra artist lists in layout order, excluding clipped or
+  out-of-layout labels that layout will not measure. Direct measurements
+  outside those lists use visible insertion order. Separating the two
+  orders avoids refilling draw-order windows repeatedly during constrained
+  layout, including when a measurement reuses a valid placement but needs
+  its outlines again. Only visible labels with a drawable display-space stretch and
   finite font sizes participate. Speculative geometry checks use existing
   converted coordinates without converting another label's units or measuring
   its text; unavailable or invalid geometry is left to ordinary placement.
@@ -791,9 +797,9 @@ plain-text runs, and the last puts the `valign` lines on the drawn font.
   them directly without planning a window. Current-window resident layouts
   are promoted in the LRU before admitting missing layouts.
   Within a window, the renderer first looks for a recent batch containing a
-  required run. Otherwise, stable draw order defines groups at each font
-  size; the groups are bounded by TeX's page limits. Only groups needed by
-  the current label are loaded. Each run occupies its own left-aligned
+  required run. Otherwise, the stable placement order defines groups at
+  each font size; the groups are bounded by TeX's page limits. Only groups
+  needed by the current label are loaded. Each run occupies its own left-aligned
   horizontal box in a vertical box, between separator rules. The DVI reader
   and matplotlib's own glyph extraction recover the rows, preserving the
   original x positions and normalizing their baselines. If a row cannot be
@@ -822,9 +828,10 @@ plain-text runs, and the last puts the `valign` lines on the drawn font.
   figures, renderers, or artists. An evicted run can recover its layout by
   reading its existing batch DVI, even if its former peers are no longer in
   the figure. The reader traverses the page but reconstructs and admits only
-  missing rows relevant to the current draw-order window (or just the
-  requested row without figure context). This protects all of the window's
-  warm rows, even if its labels come from interleaved historical batches.
+  missing rows relevant to the current measurement- or draw-order window
+  (or just the requested row without figure context). This protects all of
+  the window's warm rows, even if its labels come from interleaved historical
+  batches.
   The window is computed on demand; no artist references or draw plan are
   retained between calls. A partial recovery preserves the recorded membership
   of other rows. If that history is unavailable, the stable group or the group excluding

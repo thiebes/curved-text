@@ -762,8 +762,8 @@ plain-text runs, and the last puts the `valign` lines on the drawn font.
   190 pt). The DPI is rounded up to a whole number, and `_layout_units` rescales
   the outline to 1/100-em layout units by the remaining factor, which is within
   1% of 1 up to 72 pt.
-- **One LaTeX pass per plain run.** Each plain run is typeset once
-  (`_typeset_tex_run`) and split per character. Typesetting each character on
+- **One layout per plain run.** Each plain run is typeset together
+  and split per character. Typesetting each character on
   its own would run LaTeX once per distinct character and lose TeX's kerning
   between neighbors. Each printing character sets one item, a glyph or a rule
   (`\_` draws a rule in the default encoding), and the items, taken in order
@@ -777,13 +777,21 @@ plain-text runs, and the last puts the `valign` lines on the drawn font.
   its TeX box to within a fraction of a pixel (0.3 px at 26 pt).
   The run sits in an `\mbox`, so a long run stays on one line instead of
   breaking where matplotlib's LaTeX paragraph ends.
-- **Cost.** LaTeX runs once per distinct plain run, as matplotlib runs it once
-  per usetex string. A 37-character label's first draw takes about 2 s with an
-  empty TeX cache. Typesetting per character was rejected: a new string could
-  reuse characters already in TeX's cache, but each distinct character costs a
-  run (9 to 10 s for the same label), and TeX never sets two characters
-  together, so nothing is kerned. One LaTeX job per draw for every new run would
-  cut the cost of a figure with many short new labels (see Deferred).
+- **Batching cold runs.** When a label needs a run not in the in-memory
+  cache, it gathers new plain runs from subsequent visible curved-text labels
+  in its figure, up to the cache capacity. Runs at each distinct font size
+  share a LaTeX job, with a bounded number in each job to stay within TeX's
+  page limits. Each run occupies its own left-aligned horizontal box in a
+  vertical box, between separator rules. The DVI reader and matplotlib's
+  own glyph extraction recover the rows, preserving the original x positions
+  and normalizing their baselines. If a row cannot be split safely, it is
+  retried alone; a failed batch is divided until the erroneous run is
+  isolated, so a sibling's error is reported only when that sibling is
+  measured. A nonempty user preamble retains separate runs: TeX commands can
+  define document-global state, so sharing a document could change their
+  meaning. Math runs and the font-line probes keep their existing behavior.
+  An existing standalone DVI file is reused rather than recompiled as part
+  of a batch. A warm draw never gathers runs from peers.
 - **Cache.** Runs are cached per run, size, and the rcParams matplotlib's
   `TexManager` writes the LaTeX preamble (the LaTeX setup commands that come
   before the text) from: the user's preamble, `font.family`, and each family's
@@ -795,7 +803,10 @@ plain-text runs, and the last puts the `valign` lines on the drawn font.
   matplotlib 3.10 and 3.11, and a draw reads every glyph's run, which tripled
   the redraw time of a figure with ten labels. The cache holds 1024 runs, enough
   that a large figure's runs are not read back from their DVI files on every
-  draw.
+  draw. The cache stores only individual run layouts, not figures, renderers,
+  or artists. Matplotlib's on-disk DVI cache still works for the entire batch;
+  a different collection of cold runs in a later process can require a new
+  job even if part of the collection was typeset before.
 - **Ligatures and characters that cannot be paired.** TeX fonts join pairs such
   as `fi`, `--`, and ` `` ` into one glyph, which would leave two characters
   with one item; an empty group between such a pair keeps them apart
@@ -1033,8 +1044,6 @@ Each bullet states an invariant that tests pin and names one or two of them in
   before (a combining mark), is typeset one character at a time without
   kerning. Pairing items with characters there needs a way to tell which items
   belong to which character.
-- One LaTeX job per draw for every usetex run not yet cached, so a figure with
-  many short new labels starts LaTeX once rather than once per label.
 
 ## Ecosystem constraints
 

@@ -2957,7 +2957,7 @@ def test_usetex_plain_run_is_typeset_in_one_latex_pass(monkeypatch, tmp_path):
     # font lines the default valign reads. The container's own text, a single
     # space, is not measured either. The run cache is emptied first, so the
     # run is asked for here.
-    _core._typeset_tex_run.cache_clear()
+    _core._tex_run_cache.clear()
     sources = set()
     make_dvi = TexManager.make_dvi
 
@@ -2973,6 +2973,170 @@ def test_usetex_plain_run_is_typeset_in_one_latex_pass(monkeypatch, tmp_path):
     plt.close(fig)
     assert not {_tex_source(char) for char in "Typography AV"} & sources
     assert len(sources) == 3
+
+
+@needs_latex
+def test_usetex_batches_cold_runs_across_axes(monkeypatch):
+    _core._tex_run_cache.clear()
+    # The persistent cache may contain these runs from an earlier test session.
+    monkeypatch.setattr(_core, "_tex_run_on_disk", lambda key: False)
+    sources = []
+    make_dvi = TexManager.make_dvi
+
+    def recording(*args):
+        sources.append((args[-2], args[-1]))
+        if inspect.ismethod(make_dvi):
+            return make_dvi(*args[-2:])
+        return make_dvi(*args)
+
+    monkeypatch.setattr(TexManager, "make_dvi", recording)
+    fig, axes = plt.subplots(1, 2)
+    for ax in axes:
+        ax.set_axis_off()
+    labels = [("AV To", 16), ("office --- affluent", 16),
+              ("  spaces  ", 16), ("AV To", 16),
+              ("other size", 22), ("second size", 22)]
+    for i, (chars, size) in enumerate(labels):
+        curved_text(axes[i // 3], [0, 1], [0.2, 0.8], chars,
+                    usetex=True, fontsize=size)
+    curved_text(axes[1], [0, 1], [0, 1], "hidden run",
+                usetex=True, visible=False)
+    try:
+        _draw(fig)
+        assert _core._tex_batch_source([t for t, _ in labels[:3]]) in {
+            t for t, _ in sources}
+        assert _core._tex_batch_source([t for t, _ in labels[4:]]) in {
+            t for t, _ in sources}
+        assert not {_core._tex_run_source(t) for t, _ in labels} & {
+            t for t, _ in sources}
+        assert not any(_core._tex_run_source("hidden run") in t
+                       for t, _ in sources)
+        assert len(_core._tex_run_cache) == 5
+
+        # A warm draw never gathers runs from peers or asks TeX for them.
+        sources.clear()
+        before = np.asarray(fig.canvas.buffer_rgba()).copy()
+        _draw(fig)
+        np.testing.assert_array_equal(fig.canvas.buffer_rgba(), before)
+        assert not any(r"\mbox{" in t for t, _ in sources)
+
+        # The same drawing without prefetching must be bit-identical.
+        _core._tex_run_cache.clear()
+        monkeypatch.setattr(CurvedText, "_prefetch_tex_runs", lambda self: None)
+        _draw(fig)
+        np.testing.assert_array_equal(fig.canvas.buffer_rgba(), before)
+    finally:
+        plt.close(fig)
+
+
+@needs_latex
+@pytest.mark.parametrize("size", [12, 30, 72])
+def test_usetex_batch_matches_individual_layouts(size):
+    # Compare every metric and path exactly, including whitespace, kerning,
+    # ligature suppression, a rule (underscore), and an unpairable accent.
+    runs = ["AV To", "  spaces  ", "office --- affluent", "S_#%&",
+            "   ", "(j) [q]", "a\tb", "caf\u00e9"]
+    keys = [_core._TexRunKey(t, size, _core._tex_config()) for t in runs]
+    layouts = _core._typeset_tex_batch(keys)
+    for key in keys:
+        alone = _core._typeset_tex_run(key.chars, key.size)
+        batch = layouts.get(key)
+        if alone is None:
+            assert batch is None
+            continue
+        assert batch is not None, key
+        assert batch.widths == alone.widths
+        assert batch.spans == alone.spans
+        assert batch.heights == alone.heights
+        for (av, ac), (bv, bc) in zip(alone.outlines, batch.outlines):
+            np.testing.assert_array_equal(av, bv)
+            np.testing.assert_array_equal(ac, bc)
+
+
+@needs_latex
+def test_usetex_batch_isolates_a_bad_run(monkeypatch):
+    _core._tex_run_cache.clear()
+    monkeypatch.setattr(_core, "_tex_run_on_disk", lambda key: False)
+    fig, ax = plt.subplots()
+    good = curved_text(ax, [0, 1], [0, 1], "valid sibling", usetex=True)
+    bad = curved_text(ax, [0, 1], [0, 1], "\U0001f984", usetex=True)
+    other = curved_text(ax, [0, 1], [0, 1], "another valid sibling", usetex=True)
+    renderer = fig.canvas.get_renderer()
+    try:
+        assert good.get_window_extent(renderer).width > 0
+        assert all(key in _core._tex_run_cache
+                   for key in other._tex_run_keys(_core._tex_config()))
+        with pytest.raises(RuntimeError):
+            bad.get_window_extent(renderer)
+    finally:
+        plt.close(fig)
+
+
+@needs_latex
+def test_usetex_prefetch_reuses_existing_standalone_dvi(monkeypatch):
+    _core._tex_run_cache.clear()
+    text = "previously prepared run"
+    key = _core._TexRunKey(text, 16.0, _core._tex_config())
+    assert _core._typeset_tex_run(text, 16.0) is not None
+    assert _core._tex_run_on_disk(key)
+
+    # Even though the memory cache is empty, the individual DVI is available.
+    # Record batch membership to verify it is not recompiled with novel peers.
+    actual_on_disk = _core._tex_run_on_disk
+    monkeypatch.setattr(_core, "_tex_run_on_disk",
+                        lambda k: k == key and actual_on_disk(k))
+    batches = []
+    actual = _core._typeset_tex_batch
+
+    def recording(keys):
+        batches.append(keys)
+        return actual(keys)
+
+    monkeypatch.setattr(_core, "_typeset_tex_batch", recording)
+    fig, ax = plt.subplots()
+    ax.set_axis_off()
+    for chars in (text, "new run alpha", "new run beta"):
+        curved_text(ax, [0, 1], [0, 1], chars, usetex=True, fontsize=16)
+    try:
+        _draw(fig)
+        assert [[k.chars for k in group] for group in batches] == [
+            ["new run alpha", "new run beta"]]
+        assert key in _core._tex_run_cache
+    finally:
+        plt.close(fig)
+
+
+def test_usetex_run_cache_is_bounded_and_reuses_fallback(monkeypatch):
+    monkeypatch.setattr(_core, "_TEX_RUN_CACHE_SIZE", 3)
+    monkeypatch.setattr(_core, "_tex_run_cache", _core.OrderedDict())
+    called = []
+
+    def typeset(chars, size):
+        called.append((chars, size))
+        return None
+
+    monkeypatch.setattr(_core, "_typeset_tex_run", typeset)
+    for chars in ["a", "b", "c", "a", "d", "a", "b"]:
+        assert _core._tex_run_layout(chars, 12) is None
+        assert len(_core._tex_run_cache) <= 3
+    assert called == [(c, 12) for c in "abcdb"]
+
+
+def test_usetex_run_prefetch_skips_custom_preamble(monkeypatch):
+    fig, ax = plt.subplots()
+    label = curved_text(ax, [0, 1], [0, 1], "first", usetex=True)
+    curved_text(ax, [0, 1], [0, 1], "second", usetex=True)
+
+    def unexpected(keys):
+        pytest.fail("A user preamble must not be shared across runs")
+
+    monkeypatch.setattr(_core, "_tex_run_cache", _core.OrderedDict())
+    monkeypatch.setattr(_core, "_prefetch_tex_group", unexpected)
+    try:
+        with mpl.rc_context({"text.latex.preamble": r"\newcount\mycounter"}):
+            label._prefetch_tex_runs()
+    finally:
+        plt.close(fig)
 
 
 @needs_latex

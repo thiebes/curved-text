@@ -15,6 +15,11 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Changed
 
+- Batch uncached plain-text usetex runs across labels at the same font size.
+  This reduces LaTeX startup overhead for figures with many labels while
+  retaining individual run caching, kerning, and standalone fallback. Custom
+  LaTeX preambles retain the existing separate-run behavior
+  ([#43](https://github.com/thiebes/curved-text/issues/43)).
 - Use matplotlib's bundled DejaVu Sans font in the seaborn gallery example
   and restore its plotting settings after rendering
   ([#100](https://github.com/thiebes/curved-text/issues/100)).

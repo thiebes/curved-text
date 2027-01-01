@@ -345,11 +345,16 @@ plain `x`, an exponent extends the run upward without moving its body, and
 
 ## Kerning
 
-From matplotlib 3.11, a feature or a language can select a glyph with a
-different advance. The renderer measures text without those settings.
-`_shaped_advance_units` therefore compares the character's unhinted advance
-with and without them through `FT2Font.set_text` and `get_width_height`, at
-the outline scale. If they differ, the shaped advance gives the glyph's
+From matplotlib 3.11, plain-glyph measurements call `Text.get_window_extent`
+through a weakref-delegating renderer proxy (`_metrics_renderer`) keyed on
+the generic family aliases, hinting, AFM settings, and resolved font chain
+(and restore `_renderer` afterward). This keeps matplotlib's own layout
+metrics, backend AFM support, and cache while avoiding stale measurements
+after an alias or hinting change. A feature or a language can also select a
+glyph with a different advance, which the renderer measures without those
+settings. `_shaped_advance_units` therefore compares the character's unhinted
+advance with and without them through `FT2Font.set_text` and `get_width_height`,
+at the outline scale. If they differ, the shaped advance gives the glyph's
 width. Otherwise the renderer's original rounding stands. The result is
 cached per font selection, character, features and language. Both the
 advance and the kern use the full list of faces in the same order as

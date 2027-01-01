@@ -23,6 +23,7 @@ import matplotlib.dates as mdates
 import matplotlib.font_manager as font_manager
 import matplotlib.patheffects as pe
 import matplotlib.pyplot as plt
+import matplotlib.text as mtext
 import matplotlib.ticker as mticker
 import matplotlib.units as munits
 import numpy as np
@@ -30,7 +31,8 @@ import pandas as pd
 import pytest
 from matplotlib.backend_bases import MouseEvent
 from matplotlib.backends.backend_agg import RendererAgg
-from matplotlib.backends.backend_pdf import FigureCanvasPdf
+from matplotlib.backends.backend_pdf import FigureCanvasPdf, PdfFile, RendererPdf
+from matplotlib.backends.backend_ps import RendererPS
 from matplotlib.path import Path
 from matplotlib.testing import jpl_units
 from matplotlib.texmanager import TexManager
@@ -1249,6 +1251,98 @@ def test_fallback_search_is_reused_until_a_family_alias_changes(caplog):
         assert "MissingFace" not in caplog.text
         mpl.rcParams["font.sans-serif"] = ["DejaVu Sans Mono"]
         assert ct._kerns_px(renderer)[0] == 0.0
+        plt.close(fig)
+
+
+def _text_size(text, *, backend="agg"):
+    """Measure an independent matplotlib Text on a fresh renderer."""
+    fig = plt.figure(dpi=72 if backend != "agg" else 100)
+    artist = mtext.Text(0, 0, text, fontsize=30, fontfamily="sans-serif")
+    artist.set_figure(fig)
+    if backend == "pdf":
+        pdf = PdfFile(io.BytesIO())
+        try:
+            extent = artist.get_window_extent(RendererPdf(pdf, 72, 100, 100))
+        finally:
+            pdf.close()
+    elif backend == "ps":
+        extent = artist.get_window_extent(RendererPS(100, 100, io.StringIO()))
+    else:
+        extent = artist.get_window_extent(fig.canvas.get_renderer())
+    plt.close(fig)
+    return extent.width, extent.height
+
+
+@needs_shaping
+def test_plain_metrics_refresh_with_independent_text():
+    # Alias switches refresh advances, heights, and placement without overlap
+    # or leaving the proxy in _renderer.
+    with mpl.rc_context({"figure.dpi": 100,
+                         "font.sans-serif": ["DejaVu Sans Mono"],
+                         "text.hinting": "auto"}):
+        fig, ct = _flat_label("mmm", fontsize=30, fontfamily="sans-serif")
+        renderer = fig.canvas.get_renderer()
+        mono = _text_size("m")
+        assert ct._segments[0]._size_px(renderer) == pytest.approx(mono)
+
+        mpl.rcParams["font.sans-serif"] = ["DejaVu Sans"]
+        measured = ct.get_window_extent(renderer)
+        _draw(fig)
+        sans = _text_size("m")
+        assert sans[0] > mono[0]
+        assert ct._segments[0]._size_px(renderer) == pytest.approx(sans)
+        assert not isinstance(ct._segments[0]._renderer, _core._MetricsRenderer)
+        boxes = [_path(ct, seg, renderer).get_extents() for seg in ct._segments]
+        assert boxes[0].x1 < boxes[1].x0 and boxes[1].x1 < boxes[2].x0
+        ref_fig, ref_ct = _flat_label("mmm", fontsize=30,
+                                      fontfamily="sans-serif")
+        np.testing.assert_allclose(
+            measured.extents,
+            ref_ct.get_window_extent(ref_fig.canvas.get_renderer()).extents)
+        plt.close(ref_fig)
+
+        # Hinting changes invalidate cached placement and glyph metrics too.
+        mpl.rcParams["text.hinting"] = "none"
+        ct.get_window_extent(renderer)
+        unhinted = _text_size("m")
+        assert unhinted[0] != sans[0]
+        assert ct._segments[0]._size_px(renderer) == pytest.approx(unhinted)
+        assert _place_of(ct, ct._segments[0]).width_px == pytest.approx(
+            unhinted[0])
+        plt.close(fig)
+
+    # Tall glyphs keep height in sync with independent Text after alias switch.
+    with mpl.rc_context({"figure.dpi": 100, "font.sans-serif": ["DejaVu Sans"]}):
+        fig, ct = _flat_label("Åm", fontsize=30, fontfamily="sans-serif",
+                              box=True)
+        renderer = fig.canvas.get_renderer()
+        mpl.rcParams["font.sans-serif"] = ["STIXGeneral"]
+        _draw(fig)
+        for ch, seg in zip("Åm", ct._segments):
+            assert seg._size_px(renderer) == pytest.approx(_text_size(ch))
+        plt.close(fig)
+
+    # PDF and PS AFM backends keep AFM line metrics and AFM alias fallback.
+    with mpl.rc_context({"pdf.use14corefonts": True, "ps.useafm": True,
+                         "font.sans-serif": ["DejaVu Sans", "Helvetica"]}):
+        fig, ct = _flat_label("m", fontsize=30, fontfamily="sans-serif")
+        seg = ct._segments[0]
+        assert seg._size_px(RendererPS(100, 100, io.StringIO())) == pytest.approx(
+            _text_size("m", backend="ps"))
+        pdf = PdfFile(io.BytesIO())
+        try:
+            r_pdf = RendererPdf(pdf, 72, 100, 100)
+            helv = _text_size("m", backend="pdf")
+            assert seg._size_px(r_pdf) == pytest.approx(helv)
+            ct.get_window_extent(r_pdf)
+            mpl.rcParams["font.sans-serif"] = ["DejaVu Sans", "Courier"]
+            cour = _text_size("m", backend="pdf")
+            assert cour[0] < helv[0]
+            assert seg._size_px(r_pdf) == pytest.approx(cour)
+            ct.get_window_extent(r_pdf)
+            assert _place_of(ct, seg).width_px == pytest.approx(cour[0])
+        finally:
+            pdf.close()
         plt.close(fig)
 
 

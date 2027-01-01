@@ -12,6 +12,7 @@ import numbers
 import os
 import re
 import unicodedata
+import weakref
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 import matplotlib as mpl
@@ -444,17 +445,39 @@ def _fallback_paths(prop: font_manager.FontProperties, _key: tuple) -> tuple[str
     return tuple(manager._find_fonts_by_props(prop))  # type: ignore[attr-defined]
 
 
-def _layout_font(prop: font_manager.FontProperties) -> _LayoutFont:
+def _family_aliases() -> tuple[tuple[str, ...], ...]:
+    """Generic family alias lists from ``rcParams``."""
+    rc = mpl.rcParams
+    return (tuple(rc["font.serif"]), tuple(rc["font.sans-serif"]),
+            tuple(rc["font.cursive"]), tuple(rc["font.fantasy"]),
+            tuple(rc["font.monospace"]))
+
+
+def _metrics_state(
+    aliases: tuple[tuple[str, ...], ...] | None = None,
+) -> tuple:
+    """``rcParams`` that affect plain-text metrics without changing
+    ``FontProperties``."""
+    rc = mpl.rcParams
+    if aliases is None:
+        aliases = _family_aliases()
+    return (*aliases, rc["text.hinting"],
+            rc["pdf.use14corefonts"], rc["ps.useafm"])
+
+
+def _layout_font(
+    prop: font_manager.FontProperties,
+    aliases: tuple[tuple[str, ...], ...] | None = None,
+) -> _LayoutFont:
     """Share a font search across glyphs and repeated layout checks."""
     paths: str | tuple[str, ...]
     if _LAYOUT_TAKES_FEATURES:
         # A family alias can change without changing the properties. Also
         # account for fonts added to the manager and its search directory.
         fonts = font_manager.fontManager.ttflist
-        rc = mpl.rcParams
-        search = (tuple(rc["font.serif"]), tuple(rc["font.sans-serif"]),
-                  tuple(rc["font.cursive"]), tuple(rc["font.fantasy"]),
-                  tuple(rc["font.monospace"]), id(fonts), len(fonts),
+        if aliases is None:
+            aliases = _family_aliases()
+        search = (*aliases, id(fonts), len(fonts),
                   os.getenv("MPL_IGNORE_SYSTEM_FONTS"))
         paths = _fallback_paths(prop.copy(), search)
     else:
@@ -462,6 +485,55 @@ def _layout_font(prop: font_manager.FontProperties) -> _LayoutFont:
     return _LayoutFont(paths, mpl.rcParams.get("text.hinting_factor"),
                        mpl.rcParams.get("text.kerning_factor"),
                        mpl.rcParams.get("font.enable_last_resort", False))
+
+
+class _MetricsRenderer:
+    """Delegating proxy giving ``Text.get_window_extent`` a distinct renderer
+    identity per font-metrics state so matplotlib's own metrics cache does not
+    serve stale values."""
+
+    __slots__ = ("_renderer", "__weakref__")
+
+    def __init__(self, renderer) -> None:
+        self._renderer = weakref.ref(renderer)
+
+    def __getattr__(self, name: str) -> Any:
+        renderer = self._renderer()
+        if renderer is None:
+            raise RuntimeError("renderer is no longer alive")
+        return getattr(renderer, name)
+
+
+# Per-renderer bounded cache of metric proxies on matplotlib 3.11+.
+# Text.get_window_extent caches metrics by renderer identity and
+# FontProperties alone, so a change to a family alias, hinting, or AFM
+# setting would otherwise leave advances or heights stale.
+_METRICS_CACHE_SIZE = 64
+_metrics_renderers: weakref.WeakKeyDictionary[Any, Any] = (
+    weakref.WeakKeyDictionary())
+
+
+def _metrics_renderer(
+    renderer, layout: _LayoutFont,
+    aliases: tuple[tuple[str, ...], ...] | None = None,
+):
+    """A cached weakref proxy for ``renderer`` whose identity changes with
+    generic family aliases, hinting, AFM settings, and ``layout``."""
+    try:
+        lookup = _metrics_renderers.get(renderer)
+    except TypeError:
+        return renderer
+    if lookup is None:
+        renderer_ref = weakref.ref(renderer)
+
+        @functools.lru_cache(maxsize=_METRICS_CACHE_SIZE)
+        def _proxy(_key: tuple) -> _MetricsRenderer:
+            current = renderer_ref()
+            assert current is not None
+            return _MetricsRenderer(current)
+
+        _metrics_renderers[renderer] = lookup = _proxy
+    return lookup((*_metrics_state(aliases), layout))
 
 
 @functools.lru_cache(maxsize=_LAYOUT_CACHE_SIZE)
@@ -1453,20 +1525,29 @@ class _PlainGlyph(_OutlineSegment):
 
     def _size_px(self, renderer) -> tuple[float, float]:
         run = self._run_layout()
-        if run is None:
-            width, height = super()._size_px(renderer)
-            shaping = self._shaping()
-            if shaping is not None:
-                prop = self.get_fontproperties()
-                advance = _shaped_advance_units(
-                    _layout_font(prop), self._char, shaping)
-                if advance is not None:
-                    width = advance * _px_per_unit(renderer, prop.get_size_in_points())
-            return width, height
-        size = self.get_fontproperties().get_size_in_points()
-        px_per_unit = _px_per_unit(renderer, size)
-        return (run.widths[self._index] * px_per_unit,
-                run.heights[self._index] * px_per_unit)
+        if run is not None:
+            size = self.get_fontproperties().get_size_in_points()
+            px_per_unit = _px_per_unit(renderer, size)
+            return (run.widths[self._index] * px_per_unit,
+                    run.heights[self._index] * px_per_unit)
+        if not _LAYOUT_TAKES_FEATURES or self.get_usetex():
+            return super()._size_px(renderer)
+        prop = self.get_fontproperties()
+        aliases = _family_aliases()
+        layout = _layout_font(prop, aliases)
+        previous = getattr(self, "_renderer", None)
+        try:
+            width, height = super()._size_px(
+                _metrics_renderer(renderer, layout, aliases))
+        finally:
+            if hasattr(self, "_renderer"):
+                self._renderer = previous  # type: ignore[attr-defined]
+        shaping = self._shaping()
+        if shaping is not None:
+            advance = _shaped_advance_units(layout, self._char, shaping)
+            if advance is not None:
+                width = advance * _px_per_unit(renderer, prop.get_size_in_points())
+        return width, height
 
     def _tex_kern_units(self) -> float:
         """TeX's kern from this glyph toward the next character of its run, in
@@ -2280,6 +2361,7 @@ class CurvedText(mtext.Text):
         and position), and each segment's text, font, and usetex setting."""
         return (type(renderer), id(renderer), renderer.points_to_pixels(1.0),
                 None if curve_px is None else curve_px.tobytes(),
+                _metrics_state() if _LAYOUT_TAKES_FEATURES else None,
                 tuple(seg._content_key() for seg in self._segments))
 
     def _label_extent(self, renderer) -> Bbox:

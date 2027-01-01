@@ -780,10 +780,11 @@ plain-text runs, and the last puts the `valign` lines on the drawn font.
 - **Batching cold runs.** When a label needs a run not in the in-memory
   cache, it finds its cache-sized window in the figure's placement order.
   The standard figure, subfigure and axes containers are traversed in
-  stable zorder for drawing. Bounding-box measurement instead follows matplotlib's
-  default bbox-extra artist lists in layout order, excluding clipped or
-  out-of-layout labels that layout will not measure. Direct measurements
-  outside those lists use visible insertion order. Separating the two
+  stable zorder for drawing. Bounding-box measurement instead follows
+  matplotlib's default bbox-extra artist lists in layout order. Those lists
+  exclude out-of-layout labels and may also exclude clipped labels,
+  depending on the matplotlib version. Direct measurements outside those
+  lists use visible insertion order. Separating the two
   orders avoids refilling draw-order windows repeatedly during constrained
   layout, including when a measurement reuses a valid placement but needs
   its outlines again. Only visible labels with a drawable display-space stretch and

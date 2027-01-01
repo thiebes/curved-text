@@ -3423,18 +3423,27 @@ def test_usetex_measurement_windows_exclude_nonparticipating_artists(monkeypatch
     try:
         config = _core._tex_config()
         first, clipped, excluded, second, third = labels
-        assert [a for a in ax.get_default_bbox_extra_artists()
-                if isinstance(a, CurvedText)] == [first, second, third]
-        for label in (first, second, third):
+        # Matplotlib 3.5 includes the clipped label in its bbox-extra list;
+        # newer versions can omit it. In either case, in_layout=False is
+        # excluded, and windows must reflect the actual native list.
+        participants = [a for a in ax.get_default_bbox_extra_artists()
+                        if isinstance(a, CurvedText)]
+        assert participants in ([first, clipped, second, third],
+                                [first, second, third])
+        for i, label in enumerate(participants):
+            start = i // 3 * 3
+            expected = [peer._tex_run_keys(config)[0]
+                        for peer in participants[start:start + 3]]
             keys = label._tex_working_set(label._tex_run_keys(config), config,
                                           measuring=True)
-            assert [key.chars for key in keys] == ["first", "second", "third"]
+            assert keys == expected
         # Explicit measurements of excluded labels still batch in insertion
         # order, without measuring any peers or depending on their zorders.
         for label in (clipped, excluded):
-            keys = label._tex_working_set(label._tex_run_keys(config), config,
-                                          measuring=True)
-            assert [key.chars for key in keys] == ["first", "clipped", "excluded"]
+            if label not in participants:
+                keys = label._tex_working_set(label._tex_run_keys(config), config,
+                                              measuring=True)
+                assert [key.chars for key in keys] == ["first", "clipped", "excluded"]
     finally:
         plt.close(fig)
 

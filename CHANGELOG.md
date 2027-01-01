@@ -3,7 +3,7 @@
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 0.9.3
 
 ### Added
 
@@ -25,6 +25,10 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   ([#100](https://github.com/thiebes/curved-text/issues/100)).
 - Simplify the topographic-map example without changing its rendered output
   ([#79](https://github.com/thiebes/curved-text/issues/79)).
+
+- Update GitHub Actions and pinned documentation and release dependencies
+  ([#98](https://github.com/thiebes/curved-text/pull/98),
+  [#99](https://github.com/thiebes/curved-text/pull/99)).
 
 ## 0.9.2
 

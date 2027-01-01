@@ -20,7 +20,10 @@ import matplotlib as mpl
 import matplotlib.pyplot as plt
 import numpy as np
 import pytest
+from matplotlib.font_manager import FontProperties, findfont
+from matplotlib.text import Text
 
+from curved_text import CurvedText
 from gallery_base import draw_example, load_example
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
@@ -76,6 +79,47 @@ def test_gallery_text_shades_are_legible():
     for role, color in [*style.TEXT.items(),
                         ("reference", style.REFERENCE_COLOR)]:
         assert _wcag_contrast_on_white(color) >= 4.5, role
+
+
+def test_seaborn_gallery_font_is_reproducible(tmp_path, monkeypatch):
+    pytest.importorskip("pandas")
+    sns = pytest.importorskip("seaborn")
+    module = _load_example("example_09_seaborn_pandas")
+    if module.sample_data("Stocks.csv") is None:
+        pytest.skip("Stocks.csv sample data unavailable")
+    real_save = module.save
+
+    def check_fonts(fig, path):
+        assert mpl.rcParams["font.family"] == ["sans-serif"]
+        assert mpl.rcParams["font.sans-serif"] == ["DejaVu Sans"]
+        result = real_save(fig, path)
+        texts = [text for text in fig.findobj(match=Text) if text.get_text()]
+        assert "index level" in {text.get_text() for text in texts}
+        # CurvedText's container has placeholder text; the rendered glyphs
+        # are its private segments, not separate children of the axes.
+        labels = [text for text in texts if isinstance(text, CurvedText)]
+        assert {"".join(glyph.get_text() for glyph in label._segments)
+                for label in labels} == {"NASDAQ Composite", "S&P 500"}
+        for text in texts + [glyph for label in labels for glyph in label._segments]:
+            resolved = findfont(text.get_fontproperties(), fallback_to_default=False)
+            assert FontProperties(fname=resolved).get_name() == "DejaVu Sans"
+        return result
+
+    monkeypatch.setattr(module, "save", check_fonts)
+    images = []
+    # Simulate different ambient font preferences and check that all style
+    # parameters and the font size are restored after each render.
+    style_keys = set(sns.axes_style("whitegrid")) | {"font.size"}
+    for i, family in enumerate(("DejaVu Serif", "DejaVu Sans Mono")):
+        output = tmp_path / str(i)
+        output.mkdir()
+        with mpl.rc_context({"font.family": [family], "font.sans-serif": [family],
+                             "font.size": 12 + i, "axes.facecolor": "pink"}):
+            before = {key: mpl.rcParams[key] for key in style_keys}
+            path = module.make(str(output))
+            assert {key: mpl.rcParams[key] for key in style_keys} == before
+            images.append(Path(path).read_bytes())
+    assert images[0] == images[1]
 
 
 @pytest.mark.parametrize("name, label_count",

@@ -778,9 +778,10 @@ plain-text runs, and the last puts the `valign` lines on the drawn font.
   The run sits in an `\mbox`, so a long run stays on one line instead of
   breaking where matplotlib's LaTeX paragraph ends.
 - **Batching cold runs.** When a label needs a run not in the in-memory
-  cache, it first looks for a recent batch containing that run. Otherwise,
-  it gathers plain run keys from all visible curved-text labels in its figure.
-  Stable figure/axes insertion order, independent of zorder and cache hits,
+  cache, it gathers plain run keys from all visible curved-text labels in its
+  figure, excluding non-finite sizes (which are left to ordinary placement).
+  It first looks for a recent batch containing the required run. Otherwise,
+  stable figure/axes insertion order, independent of zorder and cache hits,
   defines groups at each font size. Groups are bounded by the layout cache
   capacity and TeX's page limits; only groups needed by the current label
   are loaded. Each run occupies its own left-aligned horizontal box in a
@@ -810,8 +811,13 @@ plain-text runs, and the last puts the `valign` lines on the drawn font.
   membership of the 32 most recently used batches, without glyph arrays,
   figures, renderers, or artists. An evicted run can recover its layout by
   reading its existing batch DVI, even if its former peers are no longer in
-  the figure. If that history is unavailable, the stable group or the group
-  excluding existing standalone DVIs can locate its earlier batch on disk
+  the figure. The reader traverses the page but reconstructs and admits only
+  missing rows relevant to the current figure (or just the requested row
+  without figure context). Relevant resident rows are promoted in the LRU
+  before recovered rows are inserted, so restoring a batch does not evict its
+  warm peers. A partial recovery preserves the recorded membership of other
+  rows. If that history is unavailable, the stable group or the group excluding
+  existing standalone DVIs can locate its earlier batch on disk
   regardless of which layouts are currently cached. A different collection
   of labels or an older batch beyond the history can still require a new
   job; there is no additional persistent cache beyond matplotlib's DVI files.

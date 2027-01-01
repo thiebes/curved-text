@@ -1250,11 +1250,15 @@ def _tex_batch_source(runs: list[str]) -> str:
     return "".join(pieces) + "}}"
 
 
-def _typeset_tex_batch(keys: list[_TexRunKey]) -> dict[_TexRunKey, _TexRunLayout]:
+def _typeset_tex_batch(
+    keys: list[_TexRunKey], *, wanted: frozenset[_TexRunKey] | None = None
+) -> dict[_TexRunKey, _TexRunLayout]:
     """Read the rows of one job at a shared size. Return only rows whose
     separation and baseline can be established and whose items pair one-to-one;
     other rows are retried on their own. A malformed page is retried in smaller
-    batches by the caller."""
+    batches by the caller. When recovering an existing batch, ``wanted`` skips
+    layout construction for other rows but still validates the page boundaries.
+    """
     size = keys[0].size
     converter = _tex_to_path(size)
     source = _tex_batch_source([key.chars for key in keys])
@@ -1296,6 +1300,8 @@ def _typeset_tex_batch(keys: list[_TexRunKey]) -> dict[_TexRunKey, _TexRunLayout
                 or any(t.y != start.y for t in row_text)
                 or any(box.y != start.y for box in rules)):
             continue
+        if wanted is not None and key not in wanted:
+            continue
         items = _tex_items(row_text, glyph_info[begin:cursor], glyph_map,
                            rules, rects[first + 2:last - 1], baseline=start.y)
         layout = _tex_layout_from_items(key.chars, size, converter, items, start, end)
@@ -1336,25 +1342,43 @@ def _remember_tex_batch(keys: Sequence[_TexRunKey],
             _tex_batch_history.popitem(last=False)
 
 
-def _reuse_tex_batch(key: _TexRunKey) -> bool:
+def _reuse_tex_batch(key: _TexRunKey,
+                     active: set[_TexRunKey] | None = None) -> bool:
     """Recover an evicted run from a recent batch's existing DVI.
 
-    The history holds only keys and successful row membership, not paths,
-    artists or glyph arrays. If the file was removed, fall back normally.
+    Recover only the requested run and its peers in the current figure (if
+    known). Preserve active cache hits rather than rebuilding them. Refilling
+    an entire historic batch can evict the working set of a small figure.
+    The history holds successful row membership independently of admission
+    to the layout cache. If the file was removed, fall back normally.
     """
     for group in reversed(_tex_batch_history):
-        if key not in _tex_batch_history[group]:
+        members = _tex_batch_history[group]
+        if key not in members:
             continue
         if _tex_run_on_disk(key):
             return False  # a standalone DVI is cheaper to read
         if not _tex_batch_on_disk(group):
             continue
+        relevant = members.intersection(active) if active is not None else frozenset()
+        relevant = relevant.union((key,))
+        wanted = relevant.difference(_tex_run_cache).union((key,))
         try:
-            layouts = _typeset_tex_batch(list(group))
+            layouts = _typeset_tex_batch(list(group), wanted=wanted)
         except _TEX_PREFETCH_ERRORS:
             continue
         if key in layouts:
-            _remember_tex_batch(group, layouts)
+            # Protect resident active peers before inserting the recovered
+            # rows, so a batch can be restored together even in a full LRU.
+            for member in group:
+                if member in relevant and member in _tex_run_cache:
+                    _tex_run_cache.move_to_end(member)
+            for member, layout in layouts.items():
+                _remember_tex_run(member, layout)
+            # Rows not examined during this recovery are still known members
+            # of the earlier successful batch.
+            _tex_batch_history[group] = members.difference(wanted).union(layouts)
+            _tex_batch_history.move_to_end(group)
             # Even if the layout cache is now smaller than the original
             # batch, retain the particular run that the caller requested.
             _remember_tex_run(key, layouts[key])
@@ -2781,6 +2805,7 @@ class CurvedText(mtext.Text):
     def _prefetch_tex_runs(self) -> None:
         """For a cold run, find its stable-size group among all visible labels
         in the figure, independent of zorder and current cache membership.
+        Historical batches admit only missing layouts relevant to this figure.
         A warm draw never walks the figure, and no artists are cached.
 
         Custom preambles may define global state that differs between separate
@@ -2793,7 +2818,8 @@ class CurvedText(mtext.Text):
         current = self._tex_run_keys(config)
         saved = {key: _tex_run_cache[key] for key in current
                  if key in _tex_run_cache}
-        if len(saved) == len(current) or len(current) > _TEX_RUN_CACHE_SIZE:
+        if (len(saved) == len(current) or len(current) > _TEX_RUN_CACHE_SIZE
+                or any(not math.isfinite(key.size) for key in current)):
             return
 
         def save_current():
@@ -2802,34 +2828,41 @@ class CurvedText(mtext.Text):
             saved.update((key, _tex_run_cache[key]) for key in current
                          if key in _tex_run_cache)
 
+        fig = self.figure
+        # Figure and SubFigure both have an axes list; the root owns all axes.
+        while fig is not None and fig.figure is not fig:
+            fig = fig.figure
+        peers: dict[_TexRunKey, None] = {}
+        if fig is not None:
+            for ax in fig.axes:
+                if not ax.get_visible() or not ax.figure.get_visible():
+                    continue
+                for label in ax.texts:
+                    if isinstance(label, CurvedText) and label.get_visible():
+                        # An invalid size on an undrawn curve must not fail
+                        # speculative grouping (e.g. int(NaN) below).
+                        peers.update(dict.fromkeys(
+                            key for key in label._tex_run_keys(config)
+                            if math.isfinite(key.size)))
+        # Keep figure/axes insertion order even when a later label is
+        # drawn first. A label measured directly might not be in the list.
+        peers.update(dict.fromkeys(current))
+        active = set(peers)
         for key in current:
             if key not in saved:
                 if not _tex_run_can_pair(key.chars):
                     saved[key] = None
-                elif _reuse_tex_batch(key):
+                elif _reuse_tex_batch(key, active):
                     save_current()
         if len(saved) < len(current):
-            fig = self.figure
-            # Figure and SubFigure both have an axes list; the root owns all axes.
-            while fig is not None and fig.figure is not fig:
-                fig = fig.figure
-            peers: dict[_TexRunKey, None] = {}
-            if fig is not None:
-                for ax in fig.axes:
-                    if not ax.get_visible() or not ax.figure.get_visible():
-                        continue
-                    for label in ax.texts:
-                        if isinstance(label, CurvedText) and label.get_visible():
-                            peers.update(dict.fromkeys(label._tex_run_keys(config)))
-            # Keep figure/axes insertion order even when a later label is
-            # drawn first. A label measured directly might not be in the list.
-            peers.update(dict.fromkeys(current))
             by_size: dict[float, list[_TexRunKey]] = {}
             for key in peers:
                 if _tex_run_can_pair(key.chars):
                     by_size.setdefault(key.size, []).append(key)
             needed = set(current) - saved.keys()
             for size, keys in by_size.items():
+                if not needed.intersection(keys):
+                    continue
                 limit = max(1, min(_TEX_RUN_CACHE_SIZE, _TEX_BATCH_MAX_RUNS,
                                   int(_TEX_BATCH_HEIGHT_PT / (size + 2))))
                 for start in range(0, len(keys), limit):

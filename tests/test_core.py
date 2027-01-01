@@ -3179,6 +3179,70 @@ def test_usetex_batch_dvi_reused_after_layout_eviction(monkeypatch, forget_histo
 
 
 @needs_latex
+def test_usetex_history_does_not_evict_small_figures_working_set(monkeypatch):
+    # Three historical groups fill the entire cache individually. The new
+    # figure only needs one run from each, so all of its runs fit comfortably.
+    monkeypatch.setattr(_core, "_TEX_RUN_CACHE_SIZE", 4)
+    monkeypatch.setattr(_core, "_tex_run_cache", _core.OrderedDict())
+    monkeypatch.setattr(_core, "_tex_batch_history", _core.OrderedDict())
+    suffix = f"{uuid.uuid4().int % 10**12:012d}"
+    config = _core._tex_config()
+    groups = [tuple(_core._TexRunKey(f"history {i} row {j} {suffix}", 12.0, config)
+                    for j in range(4)) for i in range(3)]
+    for group in groups:
+        _core._prefetch_tex_group(list(group))
+    assert len(_core._tex_batch_history) == 3
+
+    actual = _core._typeset_tex_batch
+    recoveries = []
+
+    def recording(keys, *, wanted=None):
+        recoveries.append((tuple(keys), wanted))
+        return actual(keys, wanted=wanted)
+
+    monkeypatch.setattr(_core, "_typeset_tex_batch", recording)
+    jobs = _record_latex_jobs(monkeypatch)
+    fig, ax = plt.subplots()
+    ax.set_axis_off()
+    active = {group[0] for group in groups}
+    for i, group in enumerate(groups):
+        curved_text(ax, [0, 1], [i / 3, i / 3], group[0].chars,
+                    usetex=True, fontsize=12)
+    try:
+        _draw(fig)
+        assert not any(suffix in source for source in jobs)
+        assert recoveries
+        assert all(wanted == active.intersection(group)
+                   for group, wanted in recoveries)
+        assert active <= _core._tex_run_cache.keys()
+        before = np.asarray(fig.canvas.buffer_rgba()).copy()
+
+        # Previously recovering entire historical groups evicted the live
+        # runs, so every redraw rebuilt all three batches.
+        recoveries.clear()
+        jobs.clear()
+        for _ in range(2):
+            _draw(fig)
+            assert not recoveries
+            assert not jobs
+            np.testing.assert_array_equal(fig.canvas.buffer_rgba(), before)
+
+        # A partial recovery cannot discard the recorded membership of other
+        # rows. Without a figure context, recover only the requested layout.
+        for group in groups:
+            assert _core._tex_batch_history[group] == frozenset(group)
+        _core._tex_run_cache.clear()
+        recoveries.clear()
+        key = groups[0][1]
+        assert _core._tex_run_layout(key.chars, key.size) is not None
+        assert recoveries == [(groups[0], frozenset({key}))]
+        assert set(_core._tex_run_cache) == {key}
+        assert _core._tex_batch_history[groups[0]] == frozenset(groups[0])
+    finally:
+        plt.close(fig)
+
+
+@needs_latex
 def test_usetex_batch_is_independent_of_draw_order(monkeypatch):
     monkeypatch.setattr(_core, "_tex_run_cache", _core.OrderedDict())
     monkeypatch.setattr(_core, "_tex_batch_history", _core.OrderedDict())
@@ -3225,6 +3289,28 @@ def test_usetex_batch_ignores_invalid_unrendered_peer(monkeypatch):
         bad = curved_text(ax, [0, 1], [0, 1], invalid, usetex=True)
         with pytest.raises(UnicodeEncodeError):
             bad.get_window_extent(renderer)
+    finally:
+        plt.close(fig)
+
+
+@needs_latex
+@pytest.mark.parametrize("size", [float("nan"), float("inf")])
+def test_usetex_batch_ignores_nonfinite_size_on_undrawn_peer(monkeypatch, size):
+    monkeypatch.setattr(_core, "_tex_run_cache", _core.OrderedDict())
+    monkeypatch.setattr(_core, "_tex_batch_history", _core.OrderedDict())
+    fig, ax = plt.subplots()
+    ax.set_axis_off()
+    good = curved_text(ax, [0, 1], [0, 1], "valid finite size", usetex=True)
+    bad = curved_text(ax, [0, 0], [0, 0], "undrawn nonfinite size",
+                      usetex=True, fontsize=size)
+    try:
+        renderer = fig.canvas.get_renderer()
+        assert good.get_window_extent(renderer).width > 0
+        _draw(fig)
+        before = np.asarray(fig.canvas.buffer_rgba()).copy()
+        bad.remove()
+        _draw(fig)
+        np.testing.assert_array_equal(fig.canvas.buffer_rgba(), before)
     finally:
         plt.close(fig)
 

@@ -13,6 +13,14 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   from the PR base commit rendered in the same environment, without failing tests
   ([#94](https://github.com/thiebes/curved-text/issues/94)).
 
+### Changed
+
+- Use matplotlib's bundled DejaVu Sans font in the seaborn gallery example
+  and restore its plotting settings after rendering
+  ([#100](https://github.com/thiebes/curved-text/issues/100)).
+- Simplify the topographic-map example without changing its rendered output
+  ([#79](https://github.com/thiebes/curved-text/issues/79)).
+
 ## 0.9.2
 
 ### Fixed

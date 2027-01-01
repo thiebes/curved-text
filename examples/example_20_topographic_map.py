@@ -21,6 +21,7 @@ through the text is not part of that measure.
 from __future__ import annotations
 
 import os
+from typing import NamedTuple
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -56,8 +57,16 @@ LABEL_LENGTH = 0.028
 LABEL_FONTSIZE = 8
 MAX_TURN_DEGREES = 40
 TURN_SAMPLES = 10
+# Hillshading: light from the northwest, with relief exaggerated vertically.
+LIGHT_AZIMUTH = 315
+LIGHT_ALTITUDE = 40
+VERTICAL_EXAGGERATION = 2.0
+SHADE_FRACTION = 0.9
 # The factor that darkens the hillshading, so white labels can be read on it.
 SHADE_DARKENING = 0.45
+# Pale contour lines that leave the white labels legible.
+CONTOUR_LINEWIDTH = 0.7
+CONTOUR_ALPHA = 0.6
 # The labels and the contour lines are white. White text is at least 4.5:1
 # against a background whose relative luminance is at most this value, the
 # WCAG 2 minimum for text, so a label is placed only where the shading sampled
@@ -71,6 +80,8 @@ def _gaussian_blur(grid, sigma):
     """``grid`` smoothed by a separable Gaussian of ``sigma`` cells, each edge
     padded with its own values. scipy is not a dependency, so this uses numpy
     alone."""
+    # Keep the original two-sigma terrain kernel: smooth_path uses four sigma
+    # for labels on measured data, which would change the map's contours.
     reach = int(2 * sigma)
     weights = np.exp(-0.5 * (np.arange(-reach, reach + 1) / sigma) ** 2)
     weights /= weights.sum()
@@ -97,13 +108,16 @@ def _luminance(rgb):
     return linear @ np.array([0.2126, 0.7152, 0.0722])
 
 
-def _turn_degrees(path, pos):
-    """The total turning of ``path``, in degrees, along a label's length
-    centered at ``pos``, summed over short steps so a hairpin inside the
-    length counts even where its two sides cancel."""
+def _label_stretch(path, pos):
+    """The TURN_SAMPLES points along LABEL_LENGTH centered at pos."""
     length = np.hypot(*np.diff(path, axis=0).T).sum()
     fractions = pos + np.linspace(-0.5, 0.5, TURN_SAMPLES) * LABEL_LENGTH / length
-    points = np.array([_point_at(path, f) for f in fractions])
+    return np.array([_point_at(path, f) for f in fractions])
+
+
+def _turn_degrees(points):
+    """Total turning along the sampled stretch, including hairpins whose
+    two sides would cancel if only the net change in direction were measured."""
     steps = np.diff(points, axis=0)
     turns = np.arctan2(steps[:-1, 0] * steps[1:, 1] - steps[:-1, 1] * steps[1:, 0],
                        (steps[:-1] * steps[1:]).sum(axis=1))
@@ -111,31 +125,28 @@ def _turn_degrees(path, pos):
 
 
 def _straightest_pos(path, others, dark_enough):
-    """The candidate ``pos`` at which ``path`` is straightest, among those where
-    it is straight enough for a label, has no other contour near its center,
-    and lies over shading
-    dark enough for white text, and the distance from there to the nearest other
-    contour. The label then lies on the flattest stretch the contour offers,
-    where text follows it with the least bend. ``None`` where no candidate
-    qualifies."""
-    best = (None, None, np.inf)
+    """Return (pos, room) for the straightest candidate where no other
+    contour is too near its center and the shading under it is dark enough.
+    Return None if no candidate qualifies."""
+    best = None
+    best_turn = np.inf
     for pos in CANDIDATE_POS:
-        turn = _turn_degrees(path, pos)
-        if turn > MAX_TURN_DEGREES or turn >= best[2]:
+        points = _label_stretch(path, pos)
+        turn = _turn_degrees(points)
+        if turn > MAX_TURN_DEGREES or turn >= best_turn:
             continue
-        if not dark_enough(path, pos):
+        if not dark_enough(points):
             continue
         room = float(np.min(np.hypot(*(others - _point_at(path, pos)).T)))
         if room >= MIN_ROOM:
-            best = (float(pos), room, turn)
-    return best[:2]
+            best = (float(pos), room)
+            best_turn = turn
+    return best
 
 
-def make(images_dir):
-    dem_path = sample_data("jacksboro_fault_dem.npz")
-    if dem_path is None:
-        print("  (skipped 20_topographic_map: no jacksboro_fault_dem.npz)")
-        return None
+def _load_terrain(dem_path):
+    """Load, smooth and crop the elevation grid, with its coordinate axes
+    and original cell sizes in degrees."""
     # The model's rows run from north to south. The grid has one elevation
     # per cell, and the corners are in degrees of longitude and latitude.
     with np.load(dem_path) as dem:
@@ -152,41 +163,40 @@ def make(images_dir):
     row0, row1, col0, col1 = WINDOW
     smoothed = smoothed[row0:row1, col0:col1]
     longitude, latitude = longitude[col0:col1], latitude[row0:row1]
-    west, east = longitude[0], longitude[-1]
-    south, north = latitude[0], latitude[-1]
+    return smoothed, longitude, latitude, cell_deg
 
-    # Hillshading: a light from the northwest. The cell sizes are in meters,
-    # so slopes are those of the ground, and the relief is exaggerated only by
-    # the factor ``vert_exag``.
+
+def _shade_terrain(elevation, cell_deg, south):
+    """Hillshade the terrain using cell sizes in meters, so slopes are
+    those of the ground, and darken it for the white labels."""
     cell_m = METERS_PER_DEGREE * cell_deg * [np.cos(np.radians(south)), 1]
-    shade = LightSource(azdeg=315, altdeg=40).shade(
-        smoothed, cmap=plt.cm.gist_earth, blend_mode="soft", vert_exag=2.0,
-        dx=cell_m[0], dy=cell_m[1], fraction=0.9)
+    shade = LightSource(azdeg=LIGHT_AZIMUTH, altdeg=LIGHT_ALTITUDE).shade(
+        elevation, cmap=plt.cm.gist_earth, blend_mode="soft",
+        vert_exag=VERTICAL_EXAGGERATION, dx=cell_m[0], dy=cell_m[1],
+        fraction=SHADE_FRACTION)
     shade[..., :3] *= SHADE_DARKENING
+    return shade
+
+
+class _Candidate(NamedTuple):
+    room: float
+    level: float
+    path: np.ndarray
+    pos: float
+
+
+def _label_contours(ax, contours, shade, extent):
+    """Choose and draw one upright label per elevation, where it fits."""
+    west, east, south, north = extent
     luminance = _luminance(shade[..., :3])
 
-    def dark_enough(path, pos):
-        """Whether the shading is dark enough for white text at each of the
-        ``TURN_SAMPLES`` points along ``path`` under a label centered at
-        ``pos``."""
-        length = np.hypot(*np.diff(path, axis=0).T).sum()
-        half = LABEL_LENGTH / 2 / length
-        points = np.array([_point_at(path, f) for f in
-                           np.linspace(pos - half, pos + half, TURN_SAMPLES)])
+    def dark_enough(points):
+        """Whether the shading is dark enough at every sampled point."""
         columns = np.round((points[:, 0] - west) / (east - west)
                            * (luminance.shape[1] - 1)).astype(int)
         rows = np.round((points[:, 1] - south) / (north - south)
                         * (luminance.shape[0] - 1)).astype(int)
         return bool(luminance[rows, columns].max() <= MAX_BACKGROUND_LUMINANCE)
-
-    fig = figure(17, 14, font_size=9)
-    ax = data_axes(fig.subplots())
-    ax.imshow(shade, origin="lower", extent=(west, east, south, north),
-              aspect=1 / np.cos(np.radians(south)), interpolation="bilinear")
-    first_level = CONTOUR_INTERVAL_M * np.ceil(smoothed.min() / CONTOUR_INTERVAL_M)
-    levels = np.arange(first_level, smoothed.max(), CONTOUR_INTERVAL_M)
-    contours = ax.contour(longitude, latitude, smoothed, levels=levels,
-                          colors="white", linewidths=0.7, alpha=0.6)
 
     paths = [(level, seg) for level, segs in zip(contours.levels,
                                                  contours.allsegs)
@@ -194,23 +204,47 @@ def make(images_dir):
     candidates = []
     for index, (level, seg) in enumerate(paths):
         others = np.vstack([s for i, (_, s) in enumerate(paths) if i != index])
-        pos, room = _straightest_pos(seg, others, dark_enough)
-        if pos is not None:
-            candidates.append((room, level, seg, pos))
+        placement = _straightest_pos(seg, others, dark_enough)
+        if placement is not None:
+            pos, room = placement
+            candidates.append(_Candidate(room, level, seg, pos))
     # The contour with the most room labels its elevation first, and wins a
     # collision between two labels.
     placed = []
     labeled_levels = set()
-    for _room, level, seg, pos in sorted(candidates, key=lambda c: -c[0]):
-        point = _point_at(seg, pos)
-        if level in labeled_levels or any(
+    for candidate in sorted(candidates, key=lambda c: -c.room):
+        point = _point_at(candidate.path, candidate.pos)
+        if candidate.level in labeled_levels or any(
                 np.hypot(*(point - other)) < MIN_LABEL_SEPARATION
                 for other in placed):
             continue
         placed.append(point)
-        labeled_levels.add(level)
-        curved_text(ax, seg[:, 0], seg[:, 1], f"{level:.0f} m", pos=pos,
+        labeled_levels.add(candidate.level)
+        curved_text(ax, candidate.path[:, 0], candidate.path[:, 1],
+                    f"{candidate.level:.0f} m", pos=candidate.pos,
                     upright=True, fontsize=LABEL_FONTSIZE, color="white")
+
+
+def make(images_dir):
+    dem_path = sample_data("jacksboro_fault_dem.npz")
+    if dem_path is None:
+        print("  (skipped 20_topographic_map: no jacksboro_fault_dem.npz)")
+        return None
+    elevation, longitude, latitude, cell_deg = _load_terrain(dem_path)
+    south = latitude[0]
+    extent = (longitude[0], longitude[-1], south, latitude[-1])
+    shade = _shade_terrain(elevation, cell_deg, south)
+
+    fig = figure(17, 14, font_size=9)
+    ax = data_axes(fig.subplots())
+    ax.imshow(shade, origin="lower", extent=extent,
+              aspect=1 / np.cos(np.radians(south)), interpolation="bilinear")
+    first_level = CONTOUR_INTERVAL_M * np.ceil(elevation.min() / CONTOUR_INTERVAL_M)
+    levels = np.arange(first_level, elevation.max(), CONTOUR_INTERVAL_M)
+    contours = ax.contour(longitude, latitude, elevation, levels=levels,
+                          colors="white", linewidths=CONTOUR_LINEWIDTH,
+                          alpha=CONTOUR_ALPHA)
+    _label_contours(ax, contours, shade, extent)
     ax.set_xlabel("longitude (degrees)")
     ax.set_ylabel("latitude (degrees)")
 

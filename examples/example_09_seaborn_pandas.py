@@ -2,12 +2,15 @@
 
 pandas reads the ``Stocks.csv`` sample data, and seaborn draws two stock market
 indexes in its ``whitegrid`` theme, applied in a context so it does not change
-other figures. The script skips its figure when seaborn or pandas is missing,
-or when matplotlib is too old to include ``Stocks.csv``.
+other figures, with Matplotlib's bundled DejaVu Sans font for reproducible
+font selection across systems. The script skips its figure when seaborn or
+pandas is missing, or when matplotlib is too old to include ``Stocks.csv``.
 """
 from __future__ import annotations
 
 import os
+
+import matplotlib as mpl
 
 from curved_text import curved_text
 from _style import TEXT, figure, sample_data, save, smooth_path
@@ -53,7 +56,11 @@ def make(images_dir):
                  .melt(id_vars="Date", var_name="series", value_name="level")
                  .dropna())
 
-    with sns.axes_style("whitegrid"):
+    # Seaborn's default list prefers Arial where installed. Use matplotlib's
+    # bundled font instead, and restore all rcParams (including figure's font
+    # size) when this example finishes.
+    with mpl.rc_context(), sns.axes_style("whitegrid", rc={
+            "font.family": ["sans-serif"], "font.sans-serif": ["DejaVu Sans"]}):
         fig = figure(17, 9, font_size=9)
         ax = fig.subplots()
         sns.lineplot(data=long_form, x="Date", y="level", hue="series",

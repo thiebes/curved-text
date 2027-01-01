@@ -49,6 +49,40 @@ _BOX_KEYS = ("color", "pad", "alpha")
 _LABEL_ONLY_KEYWORDS = frozenset({"visible", "rasterized"})
 _CROWDING = ("none", "curvature")
 
+# These Text properties describe the segments or placement constructed once.
+# Matplotlib exposes several of them through aliases as well as direct setters.
+_FIXED_TEXT_PROPERTIES = frozenset({
+    "text", "fontproperties", "fontfamily", "fontname", "fontsize",
+    "fontstretch", "fontstyle", "fontvariant", "fontweight", "math_fontfamily",
+    "parse_math", "usetex", "fontfeatures", "language", "position", "x", "y",
+    "transform", "rotation", "transform_rotates_text",
+})
+
+
+def _fixed_setter(setter, prop):
+    """Keep Text's constructor and property introspection working, but prevent
+    changes to the container that cannot update its already-built segments."""
+    @functools.wraps(setter)
+    def set_property(self, *args, **kwargs):
+        if getattr(self, "_construction_complete", False):
+            raise ValueError(f"{prop} is fixed at construction; "
+                             "remove and recreate the label to change it")
+        return setter(self, *args, **kwargs)
+
+    return set_property
+
+
+def _copy_font_getter(getter):
+    """Do not expose a mutable font property of a constructed label."""
+    @functools.wraps(getter)
+    def get_property(self):
+        value = getter(self)
+        if getattr(self, "_construction_complete", False):
+            return copy.deepcopy(value)
+        return value
+
+    return get_property
+
 # Crowding slack and cap for the ``"curvature"`` mode, both as fractions of the
 # concave-edge shortening relative to the line height. ``_CROWD_SLACK`` is a
 # deadband: the sidebearing whitespace already built into adjacent glyphs
@@ -1656,8 +1690,8 @@ class _OutlineSegment(mtext.Text):
         # axis scale; the data origin has none on a logit axis, a log axis that
         # masks non-positive values, or polar axes whose radial limits start
         # above zero. The axes keep a transform already set.
-        # A ``transform`` keyword forwarded from the label is replaced on
-        # purpose: the segment draws in display pixels and never uses it.
+        # The segment draws in display pixels, independently of the
+        # container's data transform.
         self.set_transform(IdentityTransform())
         self._outline_cache: tuple | None = None
         self._band_cache: tuple | None = None
@@ -2082,7 +2116,8 @@ class CurvedText(mtext.Text):
         to the ``box`` casing, which has its own color and alpha. Properties
         that describe one text box have no effect, because the curve places
         every glyph: ``ha``, ``va``, ``rotation_mode``, ``wrap``, ``bbox``,
-        ``linespacing``, ``multialignment``, and ``backgroundcolor``.
+        ``linespacing``, ``multialignment``, ``transform_rotates_text``, and
+        ``backgroundcolor``.
         ``antialiased`` is accepted and has no effect. ``label=`` adds no
         legend entry, and ``legend()`` warns once that it has no handle for the
         label. ``transform`` is replaced, because glyphs are drawn in display
@@ -2092,8 +2127,9 @@ class CurvedText(mtext.Text):
         math run (a space takes a number and draws nothing), so a saved SVG
         has each id once. Select the parts by prefix, for example
         ``[id^=lab-]``. ``rotation`` raises ``ValueError``, because the curve
-        sets each glyph's angle. Use ``box`` for a background. An unknown
-        property raises ``AttributeError``.
+        sets each glyph's angle. ``position`` also raises ``ValueError``:
+        use ``pos`` and ``anchor`` instead. Use ``box`` for a background.
+        An unknown property raises ``AttributeError``.
 
         ``parse_math=False`` treats dollar signs literally (the default comes
         from the ``text.parse_math`` rcParam, a matplotlib runtime setting).
@@ -2108,11 +2144,12 @@ class CurvedText(mtext.Text):
         - ``x`` and ``y`` are not 1-D arrays of equal length with at least two
           points.
         - ``x`` and ``y`` have no two consecutive finite points.
-        - ``pos`` is not finite.
+        - ``pos`` or ``offset`` is not finite.
         - ``anchor``, ``valign``, or ``crowding`` is not one of the listed
           values.
         - A ``box`` dict has a key other than ``color``, ``pad``, and ``alpha``.
-        - ``rotation`` is passed, because the curve sets each glyph's angle.
+        - ``rotation`` or ``position`` is passed, because the curve places
+          and rotates each glyph.
         - ``min_radius`` or ``smooth`` is a string other than ``"auto"``, or is
           negative, infinite, or NaN.
     TypeError
@@ -2225,9 +2262,10 @@ class CurvedText(mtext.Text):
     **After creation.** :func:`curved_text` and :class:`CurvedText` take the
     same arguments and make the same artist. Keep the returned object to hide it
     (``set_visible``), restack it (``set_zorder``), change its clipping, or
-    remove it (``remove()``). To change the text, color, size, or curve, remove
-    the label and make a new one. ``get_text()`` does not return the label's
-    string.
+    remove it (``remove()``). ``get_text()`` returns the original string,
+    including math delimiters and escapes. Text, font and positioning setters
+    (including aliases and bulk updates) raise ``ValueError`` after creation.
+    To change them or the curve, remove the label and make a new one.
     """
 
     def __init__(self, x: ArrayLike | Sequence[Any], y: ArrayLike | Sequence[Any],
@@ -2265,6 +2303,15 @@ class CurvedText(mtext.Text):
         if "rotation" in kwargs:
             raise ValueError(
                 "rotation is not supported: the curve sets each glyph's angle")
+        if "position" in kwargs:
+            raise ValueError("position is not supported: the curve places the label")
+        # Glyphs are placed in display coordinates from axes.transData. The
+        # container should report that data transform too, even if a caller
+        # supplied a Text transform (a documented no-op).
+        kwargs.pop("transform", None)
+        offset = float(offset)
+        if not math.isfinite(offset):
+            raise ValueError(f"offset must be finite, got {offset!r}")
         # Optional casing behind the label: a fat line following the curve at
         # the label's height. It is built before the label touches the axes, so
         # a ``box`` it cannot draw raises with the axes as they were. The label
@@ -2308,7 +2355,7 @@ class CurvedText(mtext.Text):
         # caller gave it, so ``get_position`` returns the caller's type, as for
         # any Text, and ``get_unitless_position`` the point on the axes.
         first = int(np.argmax(finite))
-        super().__init__(_at_position(x, first), _at_position(y, first), " ",
+        super().__init__(_at_position(x, first), _at_position(y, first), text,
                          **kwargs)
         runs = (_split_runs(text) if self.get_parse_math()
                 else [_Run(False, text)])
@@ -2333,16 +2380,12 @@ class CurvedText(mtext.Text):
         self._unit_callbacks: list[tuple[CallbackRegistry, int]] = []
         self._pos = float(pos)
         self._anchor = anchor
-        self._offset = float(offset)
+        self._offset = offset
         self._crowding = crowding
         self._valign = valign
         self._upright = bool(upright)
         self._min_radius = min_radius
         self._smooth = smooth
-        axes.add_artist(self)
-        # The converted curve is already kept, so the label must hear of a
-        # change of units from now on, before its first placement too.
-        self._follow_axis_units()
         self._box_pad = box_pad
         self._box: mlines.Line2D | None = box_line
         if self._box is not None:
@@ -2380,10 +2423,62 @@ class CurvedText(mtext.Text):
                                        language=languages[run_start + index] or ())
                     self._segments.append(_PlainGlyph(ch, run.text, index, **options))
             run_start += len(run.text)
-        # The parts belong to the label, not to the axes, so the axes never
-        # draws or measures one; each needs the figure to measure its text.
-        for part in self._parts():
-            part.set_figure(self.figure)
+        # FontProperties.copy() is shallow: a family list can otherwise be
+        # shared with the caller, rcParams, or between parts. Detach the fonts
+        # once, before exposing the fixed properties through the getters.
+        for part in [self, *self._segments]:
+            part.set_fontproperties(copy.deepcopy(part.get_fontproperties()))
+        # Attach only after all segments have been validated and constructed.
+        # set_figure propagates the figure to the private parts (not separate
+        # axes artists). Roll back if attachment or callback setup fails.
+        try:
+            axes.add_artist(self)
+            self._follow_axis_units()
+        except Exception:
+            if self in axes.get_children():
+                self.remove()
+            raise
+        self._construction_complete = True
+
+    # Install guards on both canonical methods and Matplotlib's actual
+    # aliases, whose inherited implementations can bypass an override. The
+    # optional shaping properties only exist on newer Matplotlib versions.
+    _aliases = martist.ArtistInspector(mtext.Text).get_aliases()
+    for _prop in _FIXED_TEXT_PROPERTIES:
+        for _name in (_prop, *(_aliases.get(_prop, set()) - _FIXED_TEXT_PROPERTIES)):
+            _setter = getattr(mtext.Text, f"set_{_name}", None)
+            if _setter is not None:
+                locals()[f"set_{_name}"] = _fixed_setter(_setter, _prop)
+
+    for _name in ("fontproperties", "font", "font_properties", "fontfamily", "family"):
+        locals()[f"get_{_name}"] = _copy_font_getter(
+            getattr(mtext.Text, f"get_{_name}"))
+
+    def _reject_fixed_updates(self, kwargs) -> None:
+        if getattr(self, "_construction_complete", False):
+            normalized = mpl.cbook.normalize_kwargs(kwargs, mtext.Text)
+            for prop in normalized:
+                if (prop in _FIXED_TEXT_PROPERTIES
+                        and hasattr(mtext.Text, f"set_{prop}")):
+                    raise ValueError(f"{prop} is fixed at construction; "
+                                     "remove and recreate the label to change it")
+
+    def set(self, **kwargs):
+        """Set supported properties. Reject fixed properties before changing any."""
+        self._reject_fixed_updates(kwargs)
+        return super().set(**kwargs)
+
+    def update(self, kwargs):
+        """Update supported properties from a mapping, as with ``set``."""
+        self._reject_fixed_updates(kwargs)
+        return super().update(kwargs)
+
+    def update_from(self, other):
+        """Copying all Text properties could invalidate the constructed label."""
+        if getattr(self, "_construction_complete", False):
+            raise ValueError("update_from is not supported; use set or update "
+                             "for mutable properties")
+        return super().update_from(other)
 
     def set_figure(self, fig) -> None:
         super().set_figure(fig)
@@ -2407,10 +2502,13 @@ class CurvedText(mtext.Text):
         # disconnected from the registry it was connected to: clearing the
         # axes replaces the registries, whose new ids start again at 0 and so
         # can name another label's callback.
+        self._disconnect_axis_units()
+        super().remove()
+
+    def _disconnect_axis_units(self) -> None:
         for registry, cid in self._unit_callbacks:
             registry.disconnect(cid)
         self._unit_callbacks = []
-        super().remove()
 
     def __getstate__(self) -> dict:
         # A pickled axes drops the label's unit callbacks, which are not
@@ -2658,10 +2756,14 @@ class CurvedText(mtext.Text):
         already does or the label is off any axes."""
         if self.axes is None or self._unit_callbacks:
             return
-        self._unit_callbacks = [
-            (axis.callbacks,
-             axis.callbacks.connect("units", self._forget_curve_floats))
-            for axis in (self.axes.xaxis, self.axes.yaxis)]
+        try:
+            for axis in (self.axes.xaxis, self.axes.yaxis):
+                registry = axis.callbacks
+                self._unit_callbacks.append(
+                    (registry, registry.connect("units", self._forget_curve_floats)))
+        except Exception:
+            self._disconnect_axis_units()
+            raise
 
     def _forget_curve_floats(self) -> None:
         """Convert the curve again at the next placement: an axis's units

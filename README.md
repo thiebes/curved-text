@@ -446,8 +446,11 @@ setters act on what is drawn: `set_visible`, `set_zorder`, `set_animated`,
 curve, and the placement arguments (`pos`, `anchor`, `offset`, `valign`,
 `box`, `crowding`, `upright`, `min_radius`, and `smooth`) are fixed when the
 label is made. To change one, remove the label (`remove()`) and make a new
-one.
-`get_text()` does not return the label's string.
+one. Text, font, and positioning setters (including aliases and bulk updates)
+raise `ValueError` rather than silently changing only the container.
+`get_text()` returns the original string, including math delimiters and escapes.
+See the [API reference](https://thiebes.github.io/curved-text/api.html) for the
+full property inventory and migration guidance.
 
 - **Vector output:** In Portable Document Format (PDF), Scalable Vector Graphics (SVG), PostScript, and Encapsulated PostScript (EPS) output, each character is
   drawn as an outline path, not as text. The label cannot be selected, searched,

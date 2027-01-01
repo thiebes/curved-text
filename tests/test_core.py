@@ -2892,16 +2892,16 @@ def test_usetex_keyword_matches_rcparam():
     plt.close(fig_rc)
 
 
-@needs_latex
-def test_container_set_usetex_does_not_move_the_label():
+def test_container_set_usetex_is_rejected_without_moving_the_label():
     # The usetex setting is fixed when the segments are built. Calling
-    # set_usetex on the container afterwards changes nothing that is drawn, so
-    # the valign lines must not switch to TeX's either; if they did, the label
-    # would shift while its glyphs stayed in the matplotlib font.
+    # set_usetex on the container afterwards must fail without changing the
+    # valign lines or glyphs.
     fig, ct = _flat_label("nnnn", fontsize=30, valign="ascender")
     renderer = fig.canvas.get_renderer()
     before = [_path(ct, seg, renderer).vertices for seg in ct._segments]
-    ct.set_usetex(True)
+    with pytest.raises(ValueError, match="usetex is fixed at construction"):
+        ct.set_usetex(True)
+    assert not ct.get_usetex()
     _draw(fig)
     after = [_path(ct, seg, renderer).vertices for seg in ct._segments]
     for b, a in zip(before, after):

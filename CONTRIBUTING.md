@@ -225,6 +225,9 @@ The maintainer makes releases. Open a release pull request that:
   and ORCIDs where the metadata format supports them. Update the contributor
   acknowledgments as appropriate. Follow the [authorship policy](AUTHORSHIP.md)
   and obtain the contributor's consent before adding them as an author.
+  Use name-only entries for `authors` in `pyproject.toml` so the generated
+  `Author` metadata preserves their order; put the maintainer contact
+  information in `maintainers`.
 
 The DOI in `CITATION.cff` and the README badge is the Zenodo concept DOI for
 the project. Preserve it across releases; every archived version has its own

@@ -480,10 +480,13 @@ one.
   0 to 1 places the anchor on the straight extension beyond an end; a value far
   outside can place it outside the figure. Use `clip_on=False` to see an anchor
   outside the axes.
-- **Cost:** The time of a draw grows with the number of characters and the
-  number of curve points, and is paid on every redraw. If interactive pan and
-  zoom feels slow, pass fewer points: decimate or smooth the curve. Dozens of
-  labels draw in well under a second.
+- **Cost:** The layout is recomputed on every draw; its cost grows with the
+  number of characters and curve points. If interactive pan and zoom feels
+  slow, pass fewer points: decimate or smooth the curve. With `usetex=True`,
+  the first draw of many distinct new labels can be much slower because LaTeX
+  starts separately for each uncached text run. Later draws reuse cached
+  typesetting. See
+  [LaTeX typesetting and caching](https://thiebes.github.io/curved-text/usetex.html#how-runs-are-typeset-and-cached).
 
 ## How it works
 
@@ -527,6 +530,18 @@ Full documentation, including the API reference and the design notes, is at
 worked examples are in the
 [example gallery](https://thiebes.github.io/curved-text/gallery.html).
 
+## Citing curved-text
+
+If you use curved-text in research, please cite the software in your
+references. The [citation file](https://github.com/thiebes/curved-text/blob/main/CITATION.cff)
+contains the project's citation metadata; GitHub also provides formatted
+citations through its "Cite this repository" link.
+
+For reproducible research, cite the particular release you used. The
+[Zenodo concept DOI](https://doi.org/10.5281/zenodo.20725006) links to the
+archive across versions. Select the corresponding release in Zenodo's
+version list and use its citation, including the version-specific DOI.
+
 ## Contributing
 
 Bug reports, feature requests, and pull requests are welcome. See
@@ -534,35 +549,45 @@ Bug reports, feature requests, and pull requests are welcome. See
 for the development install, how to run the tests, linting, and the rest of the
 workflow. By participating you agree to the
 [Code of Conduct](https://github.com/thiebes/curved-text/blob/main/CODE_OF_CONDUCT.md).
+The [authorship policy](https://github.com/thiebes/curved-text/blob/main/AUTHORSHIP.md)
+describes how authorship is determined, and the
+[contributor list](https://github.com/thiebes/curved-text/blob/main/CONTRIBUTORS.md)
+acknowledges contributions to the project.
 
 ## Development and AI use
 
-Generative AI tools were used to develop and maintain this package. The author
-(the sole maintainer) directed the design and reviewed, tested, and approved
-every change before committing it.
+Generative AI tools have assisted the development and maintenance of this
+package. The project maintainer directs the project and is responsible for
+reviewing and accepting changes, testing releases, and publishing them.
+Other contributors have made substantive technical contributions of their own.
+Human contributions, including AI-assisted work, are recognized according to
+the [authorship policy](https://github.com/thiebes/curved-text/blob/main/AUTHORSHIP.md).
 
-- **Design and direction.** The architecture and the design decisions were the
-  maintainer's: the chord-across-width placement, the `_CurveFrame`
+- **Design and direction.** The maintainer established the original
+  architecture, including chord-across-width placement, the `_CurveFrame`
   display-space geometry, tangent-extension overflow, and the choice to support
   mathtext by bending glyph outlines along the curve. The mathtext feature was
   iterated against real problems found in use, including the baseline-alignment
   fix and the move from a per-character stroke to a single box casing once the
   per-letter halo was found to leave gaps. AI assisted in drafting the design
   documents and the implementation against these decisions.
-- **Code.** The implementation in `src/curved_text/` was drafted with
-  substantial AI assistance against that design, then reviewed and revised by
-  the maintainer. Correctness, cross-version compatibility (the test suite runs
-  against a matplotlib floor and a pre-release), packaging, and the release
-  process were the maintainer's responsibility.
+- **Code.** Much of the original implementation in `src/curved_text/` was
+  drafted with substantial AI assistance against that design, then reviewed
+  and revised by the maintainer. Contributors have since extended the
+  implementation, including its LaTeX rendering and font shaping support.
+  The maintainer oversees cross-version compatibility (the test suite runs
+  against a matplotlib floor and a pre-release), packaging, and releases.
 - **Tests.** The test suite in `tests/` was drafted with AI assistance and
   reviewed by the maintainer, and is run in CI on every change.
 - **Documentation.** The README, API reference, and example gallery prose were
   drafted with AI assistance and edited by the maintainer.
-- **How AI was used.** Primarily conversational and agentic drafting with
-  Anthropic's Claude. The maintainer provided the problem framing, the design
-  decisions, and the final review.
+- **How AI was used.** The maintainer has primarily used Anthropic's Claude for
+  conversational and agentic drafting, and OpenAI's ChatGPT for code review,
+  testing, and documentation work. Human contributors provide the problem
+  framing, make design decisions, and evaluate the results of AI-assisted work.
 
-No AI-generated content was committed without human review.
+AI-generated contributions are subject to human review before acceptance into
+the project.
 
 ## License
 

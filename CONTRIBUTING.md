@@ -3,6 +3,10 @@
 Bug reports, feature requests, and pull requests are welcome. By participating
 you agree to abide by the [Code of Conduct](CODE_OF_CONDUCT.md).
 
+See the [authorship policy](AUTHORSHIP.md) for how contributions are recognized
+and how software authorship is determined, and the [contributor list](CONTRIBUTORS.md)
+for acknowledgment of contributions.
+
 ## Reporting issues
 
 Open an issue on the [issue tracker](https://github.com/thiebes/curved-text/issues).
@@ -208,11 +212,26 @@ in `ci.yml`.
 
 ## Releasing
 
-The maintainer makes releases. Open a release pull request that makes three
-changes: it changes `version` in `pyproject.toml`; it changes `version` and
-`date-released` in `CITATION.cff`; and it renames the `## Unreleased` heading
-in [CHANGELOG.md](CHANGELOG.md) to exactly `## X.Y.Z`. The workflow finds the
-release notes by that line, so a date in the heading gives empty notes.
+The maintainer makes releases. Open a release pull request that:
+
+- Updates `version` in `pyproject.toml`.
+- Updates `version` and `date-released` in `CITATION.cff`.
+- Renames the `## Unreleased` heading in [CHANGELOG.md](CHANGELOG.md) to
+  exactly `## X.Y.Z`. The workflow finds the release notes by that line, so
+  a date in the heading gives empty notes.
+- Checks that the author names and order match in `CITATION.cff`,
+  `.zenodo.json` (creators), and `pyproject.toml` (authors). Update them
+  together when authorship changes, using the authors' agreed citation names
+  and ORCIDs where the metadata format supports them. Update the contributor
+  acknowledgments as appropriate. Follow the [authorship policy](AUTHORSHIP.md)
+  and obtain the contributor's consent before adding them as an author.
+  Use name-only entries for `authors` in `pyproject.toml` so the generated
+  `Author` metadata preserves their order; put the maintainer contact
+  information in `maintainers`.
+
+The DOI in `CITATION.cff` and the README badge is the Zenodo concept DOI for
+the project. Preserve it across releases; every archived version has its own
+DOI that researchers can use to identify the specific release.
 
 After the pull request is merged and CI on `main` passes, tag the merge commit
 with an annotated tag and push the tag:
@@ -230,7 +249,10 @@ the `pypi` environment. It then creates the matching GitHub release from the
 CHANGELOG section for that version.
 
 Watch the Publish run in the Actions tab, then check the new version on PyPI
-and the GitHub release. If you add an image or text to the release page by
+and the GitHub release. When the Zenodo archive of the release appears, verify
+its version, creator list and order, and version-specific DOI. Preserve the
+authorship metadata of previous releases except when correcting an error in
+the record itself. If you add an image or text to the release page by
 hand, do it after the run, because a re-run replaces the release notes with the
 CHANGELOG section. If the version check fails, nothing is published: delete the
 tag locally and on the remote, fix the version, and tag again. A version that

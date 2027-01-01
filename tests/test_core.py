@@ -15,6 +15,7 @@ import pickle
 import re
 import shutil
 import subprocess
+import uuid
 import warnings
 
 import matplotlib as mpl
@@ -2958,6 +2959,7 @@ def test_usetex_plain_run_is_typeset_in_one_latex_pass(monkeypatch, tmp_path):
     # space, is not measured either. The run cache is emptied first, so the
     # run is asked for here.
     _core._tex_run_cache.clear()
+    _core._tex_batch_history.clear()
     sources = set()
     make_dvi = TexManager.make_dvi
 
@@ -2978,8 +2980,10 @@ def test_usetex_plain_run_is_typeset_in_one_latex_pass(monkeypatch, tmp_path):
 @needs_latex
 def test_usetex_batches_cold_runs_across_axes(monkeypatch):
     _core._tex_run_cache.clear()
+    _core._tex_batch_history.clear()
     # The persistent cache may contain these runs from an earlier test session.
     monkeypatch.setattr(_core, "_tex_run_on_disk", lambda key: False)
+    monkeypatch.setattr(_core, "_tex_batch_on_disk", lambda keys: False)
     sources = []
     make_dvi = TexManager.make_dvi
 
@@ -3022,6 +3026,7 @@ def test_usetex_batches_cold_runs_across_axes(monkeypatch):
 
         # The same drawing without prefetching must be bit-identical.
         _core._tex_run_cache.clear()
+        _core._tex_batch_history.clear()
         monkeypatch.setattr(CurvedText, "_prefetch_tex_runs", lambda self: None)
         _draw(fig)
         np.testing.assert_array_equal(fig.canvas.buffer_rgba(), before)
@@ -3056,7 +3061,9 @@ def test_usetex_batch_matches_individual_layouts(size):
 @needs_latex
 def test_usetex_batch_isolates_a_bad_run(monkeypatch):
     _core._tex_run_cache.clear()
+    _core._tex_batch_history.clear()
     monkeypatch.setattr(_core, "_tex_run_on_disk", lambda key: False)
+    monkeypatch.setattr(_core, "_tex_batch_on_disk", lambda keys: False)
     fig, ax = plt.subplots()
     good = curved_text(ax, [0, 1], [0, 1], "valid sibling", usetex=True)
     bad = curved_text(ax, [0, 1], [0, 1], "\U0001f984", usetex=True)
@@ -3075,6 +3082,7 @@ def test_usetex_batch_isolates_a_bad_run(monkeypatch):
 @needs_latex
 def test_usetex_prefetch_reuses_existing_standalone_dvi(monkeypatch):
     _core._tex_run_cache.clear()
+    _core._tex_batch_history.clear()
     text = "previously prepared run"
     key = _core._TexRunKey(text, 16.0, _core._tex_config())
     assert _core._typeset_tex_run(text, 16.0) is not None
@@ -3085,6 +3093,7 @@ def test_usetex_prefetch_reuses_existing_standalone_dvi(monkeypatch):
     actual_on_disk = _core._tex_run_on_disk
     monkeypatch.setattr(_core, "_tex_run_on_disk",
                         lambda k: k == key and actual_on_disk(k))
+    monkeypatch.setattr(_core, "_tex_batch_on_disk", lambda keys: False)
     batches = []
     actual = _core._typeset_tex_batch
 
@@ -3104,6 +3113,135 @@ def test_usetex_prefetch_reuses_existing_standalone_dvi(monkeypatch):
         assert key in _core._tex_run_cache
     finally:
         plt.close(fig)
+
+
+def _record_latex_jobs(monkeypatch):
+    """Record actual compiler invocations, not reads of cached DVI files."""
+    jobs = []
+    original = TexManager._run_checked_subprocess
+
+    def recording(*args, **kwargs):
+        command, tex = args[-2:]
+        if command[0] == "latex":
+            jobs.append(tex)
+        if inspect.ismethod(original):
+            return original(*args[-2:], **kwargs)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(TexManager, "_run_checked_subprocess", recording)
+    return jobs
+
+
+@needs_latex
+@pytest.mark.parametrize("forget_history", [False, True])
+def test_usetex_batch_dvi_reused_after_layout_eviction(monkeypatch, forget_history):
+    # Six runs with room for only five reproduce the >1024-run case cheaply.
+    # Unique text guarantees a cold DVI cache on the first draw.
+    monkeypatch.setattr(_core, "_TEX_RUN_CACHE_SIZE", 5)
+    monkeypatch.setattr(_core, "_tex_run_cache", _core.OrderedDict())
+    monkeypatch.setattr(_core, "_tex_batch_history", _core.OrderedDict())
+    jobs = _record_latex_jobs(monkeypatch)
+    fig, ax = plt.subplots()
+    ax.set_axis_off()
+    suffix = f"{uuid.uuid4().int % 10**12:012d}"
+    labels = [curved_text(ax, [0, 1], [i / 6, i / 6],
+                          f"run {i} {suffix}", usetex=True, fontsize=12)
+              for i in range(6)]
+    try:
+        _draw(fig)
+        assert len([source for source in jobs if suffix in source]) == 2
+        before = np.asarray(fig.canvas.buffer_rgba()).copy()
+        assert len(_core._tex_run_cache) == 5
+        first = labels[0]._tex_run_keys(_core._tex_config())[0]
+        assert first not in _core._tex_run_cache
+
+        jobs.clear()
+        if forget_history:
+            # Even without the in-process index, the unchanged figure's
+            # stable group must locate the original batch on disk.
+            _core._tex_batch_history.clear()
+        _draw(fig)
+        assert not jobs
+        np.testing.assert_array_equal(fig.canvas.buffer_rgba(), before)
+        assert len(_core._tex_run_cache) == 5
+
+        # The source index also recovers a run when its former batch peers
+        # are no longer in the figure.
+        for label in labels[1:]:
+            label.remove()
+        _core._tex_run_cache.clear()
+        jobs.clear()
+        _draw(fig)
+        assert not jobs
+        assert first in _core._tex_run_cache
+    finally:
+        plt.close(fig)
+
+
+@needs_latex
+def test_usetex_batch_is_independent_of_draw_order(monkeypatch):
+    monkeypatch.setattr(_core, "_tex_run_cache", _core.OrderedDict())
+    monkeypatch.setattr(_core, "_tex_batch_history", _core.OrderedDict())
+    jobs = _record_latex_jobs(monkeypatch)
+    fig, ax = plt.subplots()
+    ax.set_axis_off()
+    suffix = f"{uuid.uuid4().int % 10**12:012d}"
+    texts = [f"reverse {i} {suffix}" for i in range(6)]
+    for i, chars in enumerate(texts):
+        curved_text(ax, [0, 1], [i / 6, i / 6], chars,
+                    usetex=True, fontsize=12, zorder=6 - i)
+    try:
+        _draw(fig)
+        assert [source for source in jobs if suffix in source] == [
+            _core._tex_batch_source(texts)]
+        assert len(_core._tex_run_cache) == len(texts)
+    finally:
+        plt.close(fig)
+
+
+@needs_latex
+def test_usetex_batch_ignores_invalid_unrendered_peer(monkeypatch):
+    monkeypatch.setattr(_core, "_tex_run_cache", _core.OrderedDict())
+    monkeypatch.setattr(_core, "_tex_batch_history", _core.OrderedDict())
+    fig, ax = plt.subplots()
+    ax.set_axis_off()
+    good = curved_text(ax, [0, 1], [0, 1], "valid surrogate sibling",
+                       usetex=True)
+    # A degenerate curve is never drawn. get_basefile nevertheless attempts
+    # to encode its source during speculative lookup.
+    invalid = "invalid \udcff"
+    bad = curved_text(ax, [0, 0], [0, 0], invalid, usetex=True)
+    try:
+        renderer = fig.canvas.get_renderer()
+        assert good.get_window_extent(renderer).width > 0
+        _draw(fig)
+        before = np.asarray(fig.canvas.buffer_rgba()).copy()
+        bad.remove()
+        _draw(fig)
+        np.testing.assert_array_equal(fig.canvas.buffer_rgba(), before)
+
+        # The same invalid string on a drawable curve still reports its own
+        # encoding error when actually measured.
+        bad = curved_text(ax, [0, 1], [0, 1], invalid, usetex=True)
+        with pytest.raises(UnicodeEncodeError):
+            bad.get_window_extent(renderer)
+    finally:
+        plt.close(fig)
+
+
+def test_usetex_batch_history_is_bounded(monkeypatch):
+    monkeypatch.setattr(_core, "_TEX_BATCH_HISTORY_SIZE", 2)
+    monkeypatch.setattr(_core, "_tex_run_cache", _core.OrderedDict())
+    monkeypatch.setattr(_core, "_tex_batch_history", _core.OrderedDict())
+    config = _core._tex_config()
+    layout = _core._TexRunLayout((), (), (), ())
+    groups = [tuple(_core._TexRunKey(f"{i}-{j}", 12, config)
+                    for j in range(2)) for i in range(3)]
+    for group in groups:
+        _core._remember_tex_batch(group, dict.fromkeys(group, layout))
+    assert list(_core._tex_batch_history) == groups[1:]
+    assert list(_core._tex_batch_history.values()) == [
+        frozenset(group) for group in groups[1:]]
 
 
 def test_usetex_run_cache_is_bounded_and_reuses_fallback(monkeypatch):

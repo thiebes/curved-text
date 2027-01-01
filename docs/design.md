@@ -778,20 +778,23 @@ plain-text runs, and the last puts the `valign` lines on the drawn font.
   The run sits in an `\mbox`, so a long run stays on one line instead of
   breaking where matplotlib's LaTeX paragraph ends.
 - **Batching cold runs.** When a label needs a run not in the in-memory
-  cache, it gathers new plain runs from subsequent visible curved-text labels
-  in its figure, up to the cache capacity. Runs at each distinct font size
-  share a LaTeX job, with a bounded number in each job to stay within TeX's
-  page limits. Each run occupies its own left-aligned horizontal box in a
+  cache, it first looks for a recent batch containing that run. Otherwise,
+  it gathers plain run keys from all visible curved-text labels in its figure.
+  Stable figure/axes insertion order, independent of zorder and cache hits,
+  defines groups at each font size. Groups are bounded by the layout cache
+  capacity and TeX's page limits; only groups needed by the current label
+  are loaded. Each run occupies its own left-aligned horizontal box in a
   vertical box, between separator rules. The DVI reader and matplotlib's
   own glyph extraction recover the rows, preserving the original x positions
   and normalizing their baselines. If a row cannot be split safely, it is
   retried alone; a failed batch is divided until the erroneous run is
-  isolated, so a sibling's error is reported only when that sibling is
-  measured. A nonempty user preamble retains separate runs: TeX commands can
+  isolated, so a sibling's error (including a failure to hash its TeX source
+  during a speculative disk-cache lookup) is reported only when that sibling
+  is measured. A nonempty user preamble retains separate runs: TeX commands can
   define document-global state, so sharing a document could change their
   meaning. Math runs and the font-line probes keep their existing behavior.
   An existing standalone DVI file is reused rather than recompiled as part
-  of a batch. A warm draw never gathers runs from peers.
+  of a new batch. A warm draw never gathers runs from peers.
 - **Cache.** Runs are cached per run, size, and the rcParams matplotlib's
   `TexManager` writes the LaTeX preamble (the LaTeX setup commands that come
   before the text) from: the user's preamble, `font.family`, and each family's
@@ -803,10 +806,15 @@ plain-text runs, and the last puts the `valign` lines on the drawn font.
   matplotlib 3.10 and 3.11, and a draw reads every glyph's run, which tripled
   the redraw time of a figure with ten labels. The cache holds 1024 runs, enough
   that a large figure's runs are not read back from their DVI files on every
-  draw. The cache stores only individual run layouts, not figures, renderers,
-  or artists. Matplotlib's on-disk DVI cache still works for the entire batch;
-  a different collection of cold runs in a later process can require a new
-  job even if part of the collection was typeset before.
+  draw. A separate bounded history records the keys and successful row
+  membership of the 32 most recently used batches, without glyph arrays,
+  figures, renderers, or artists. An evicted run can recover its layout by
+  reading its existing batch DVI, even if its former peers are no longer in
+  the figure. If that history is unavailable, the stable group or the group
+  excluding existing standalone DVIs can locate its earlier batch on disk
+  regardless of which layouts are currently cached. A different collection
+  of labels or an older batch beyond the history can still require a new
+  job; there is no additional persistent cache beyond matplotlib's DVI files.
 - **Ligatures and characters that cannot be paired.** TeX fonts join pairs such
   as `fi`, `--`, and ` `` ` into one glyph, which would leave two characters
   with one item; an empty group between such a pair keeps them apart

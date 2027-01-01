@@ -205,6 +205,11 @@ _TEX_RUN_CACHE_SIZE = 1024
 # if a batch cannot be read as one page it is divided and retried.
 _TEX_BATCH_HEIGHT_PT = 4800
 _TEX_BATCH_MAX_RUNS = 512
+# Keep the sources of a bounded number of successful batches, independently
+# of the (much larger) glyph arrays in the run cache. This lets a run find
+# its DVI after eviction, even if the labels in the figure have changed.
+_TEX_BATCH_HISTORY_SIZE = 32
+_TEX_PREFETCH_ERRORS = (RuntimeError, ValueError, OSError, LookupError)
 # The 2sp rules between rows cannot be confused with the 1sp edge rules.
 _TEX_ROW_SEPARATOR = r"\hrule width 2sp height 2sp depth 0sp"
 
@@ -258,6 +263,8 @@ class _TexRunKey(NamedTuple):
 
 # A missing entry differs from None, which records an unpairable run.
 _tex_run_cache: OrderedDict[_TexRunKey, _TexRunLayout | None] = OrderedDict()
+_tex_batch_history: OrderedDict[
+    tuple[_TexRunKey, ...], frozenset[_TexRunKey]] = OrderedDict()
 
 
 class _TexItem(NamedTuple):
@@ -1144,6 +1151,8 @@ def _tex_run_layout(chars: str, size: float) -> _TexRunLayout | None:
     if key in _tex_run_cache:
         _tex_run_cache.move_to_end(key)
         return _tex_run_cache[key]
+    if _reuse_tex_batch(key):
+        return _tex_run_cache[key]
     result = _typeset_tex_run(chars, size)
     _remember_tex_run(key, result)
     return result
@@ -1297,13 +1306,60 @@ def _typeset_tex_batch(keys: list[_TexRunKey]) -> dict[_TexRunKey, _TexRunLayout
     return result
 
 
+def _tex_source_on_disk(source: str, size: float) -> bool:
+    """A speculative cache lookup must not raise on another label's input."""
+    try:
+        return os.path.isfile(TexManager().get_basefile(source, size) + ".dvi")
+    except _TEX_PREFETCH_ERRORS:
+        return False
+
+
 def _tex_run_on_disk(key: _TexRunKey) -> bool:
     """Reuse an existing standalone DVI rather than recompile it in a batch."""
-    try:
-        return os.path.isfile(TexManager().get_basefile(
-            _tex_run_source(key.chars), key.size) + ".dvi")
-    except OSError:
-        return False
+    return _tex_source_on_disk(_tex_run_source(key.chars), key.size)
+
+
+def _tex_batch_on_disk(keys: Sequence[_TexRunKey]) -> bool:
+    return len(keys) > 1 and _tex_source_on_disk(
+        _tex_batch_source([key.chars for key in keys]), keys[0].size)
+
+
+def _remember_tex_batch(keys: Sequence[_TexRunKey],
+                        layouts: dict[_TexRunKey, _TexRunLayout]) -> None:
+    for key, layout in layouts.items():
+        _remember_tex_run(key, layout)
+    if layouts:
+        group = tuple(keys)
+        _tex_batch_history[group] = frozenset(layouts)
+        _tex_batch_history.move_to_end(group)
+        if len(_tex_batch_history) > _TEX_BATCH_HISTORY_SIZE:
+            _tex_batch_history.popitem(last=False)
+
+
+def _reuse_tex_batch(key: _TexRunKey) -> bool:
+    """Recover an evicted run from a recent batch's existing DVI.
+
+    The history holds only keys and successful row membership, not paths,
+    artists or glyph arrays. If the file was removed, fall back normally.
+    """
+    for group in reversed(_tex_batch_history):
+        if key not in _tex_batch_history[group]:
+            continue
+        if _tex_run_on_disk(key):
+            return False  # a standalone DVI is cheaper to read
+        if not _tex_batch_on_disk(group):
+            continue
+        try:
+            layouts = _typeset_tex_batch(list(group))
+        except _TEX_PREFETCH_ERRORS:
+            continue
+        if key in layouts:
+            _remember_tex_batch(group, layouts)
+            # Even if the layout cache is now smaller than the original
+            # batch, retain the particular run that the caller requested.
+            _remember_tex_run(key, layouts[key])
+            return True
+    return False
 
 
 def _prefetch_tex_group(keys: list[_TexRunKey]) -> None:
@@ -1317,20 +1373,48 @@ def _prefetch_tex_group(keys: list[_TexRunKey]) -> None:
         key = keys[0]
         try:
             _tex_run_layout(key.chars, key.size)
-        except (RuntimeError, ValueError, OSError, LookupError):
+        except _TEX_PREFETCH_ERRORS:
             pass
         return
     try:
         layouts = _typeset_tex_batch(keys)
-    except (RuntimeError, ValueError, OSError, LookupError):
+    except _TEX_PREFETCH_ERRORS:
         middle = len(keys) // 2
         _prefetch_tex_group(keys[:middle])
         _prefetch_tex_group(keys[middle:])
         return
-    for key, layout in layouts.items():
-        _remember_tex_run(key, layout)
+    _remember_tex_batch(keys, layouts)
     for key in keys:
         if key not in layouts:
+            _prefetch_tex_group([key])
+
+
+def _prefetch_stable_tex_group(keys: list[_TexRunKey]) -> None:
+    """Prefer a DVI for the stable group over a job for its current misses.
+
+    Standalone files from prior draws remain reusable. The reduced group
+    excluding those files also has stable membership while they exist.
+    """
+    if len(keys) < 2:
+        return  # ordinary placement handles an isolated run
+    if _tex_batch_on_disk(keys):
+        _prefetch_tex_group(keys)
+        return
+    standalone, remaining = [], []
+    for key in keys:
+        if _tex_run_on_disk(key):
+            standalone.append(key)
+        else:
+            remaining.append(key)
+    # Check the reduced group before dropping in-memory hits. This recovers
+    # a cached batch after eviction, even when the history no longer has it.
+    if remaining != keys and _tex_batch_on_disk(remaining):
+        _prefetch_tex_group(remaining)
+    else:
+        _prefetch_tex_group([key for key in remaining
+                             if key not in _tex_run_cache])
+    for key in standalone:
+        if key not in _tex_run_cache:
             _prefetch_tex_group([key])
 
 
@@ -2695,9 +2779,9 @@ class CurvedText(mtext.Text):
             if isinstance(seg, _PlainGlyph) and seg.get_usetex()))
 
     def _prefetch_tex_runs(self) -> None:
-        """When a run of this label is cold, gather cold runs from subsequent
-        visible labels in its figure before the first measurement. A warm draw
-        never walks the figure, and no renderer, label, or figure is cached.
+        """For a cold run, find its stable-size group among all visible labels
+        in the figure, independent of zorder and current cache membership.
+        A warm draw never walks the figure, and no artists are cached.
 
         Custom preambles may define global state that differs between separate
         TeX documents and a shared one. Keep their existing single-run behavior.
@@ -2707,53 +2791,55 @@ class CurvedText(mtext.Text):
             return
         config = _tex_config()
         current = self._tex_run_keys(config)
-        missing = [key for key in current if key not in _tex_run_cache]
-        if not missing:
+        saved = {key: _tex_run_cache[key] for key in current
+                 if key in _tex_run_cache}
+        if len(saved) == len(current) or len(current) > _TEX_RUN_CACHE_SIZE:
             return
-        # Protect the current label's warm runs as new entries enter the LRU.
+
+        def save_current():
+            # A label can straddle batches or sizes. Preserve its runs locally
+            # while other batches are read, then restore them to the LRU.
+            saved.update((key, _tex_run_cache[key]) for key in current
+                         if key in _tex_run_cache)
+
         for key in current:
-            if key in _tex_run_cache:
-                _tex_run_cache.move_to_end(key)
-        capacity = max(0, _TEX_RUN_CACHE_SIZE - (len(current) - len(missing)))
-        pending = dict.fromkeys(missing[:capacity])
-        fig = self.figure
-        # Figure and SubFigure both have an axes list; the root owns all axes.
-        while fig is not None and fig.figure is not fig:
-            fig = fig.figure
-        if fig is not None and len(pending) < capacity:
-            seen_self = False
-            for ax in fig.axes:
-                if not ax.get_visible() or not ax.figure.get_visible():
-                    continue
-                for label in ax.texts:
-                    if label is self:
-                        seen_self = True
-                    elif (seen_self and isinstance(label, CurvedText)
-                          and label.get_visible()):
-                        for key in label._tex_run_keys(config):
-                            if key not in _tex_run_cache:
-                                pending.setdefault(key, None)
-                            if len(pending) >= capacity:
-                                break
-                    if len(pending) >= capacity:
-                        break
-                if len(pending) >= capacity:
-                    break
-        if len(pending) == 1:
-            return  # ordinary placement will cache the isolated run
-        by_size: dict[float, list[_TexRunKey]] = {}
-        for key in pending:
-            if not _tex_run_can_pair(key.chars):
-                _remember_tex_run(key, None)
-            elif _tex_run_on_disk(key):
-                _prefetch_tex_group([key])
-            else:
-                by_size.setdefault(key.size, []).append(key)
-        for size, keys in by_size.items():
-            limit = max(1, min(_TEX_BATCH_MAX_RUNS,
-                              int(_TEX_BATCH_HEIGHT_PT / (size + 2))))
-            for start in range(0, len(keys), limit):
-                _prefetch_tex_group(keys[start:start + limit])
+            if key not in saved:
+                if not _tex_run_can_pair(key.chars):
+                    saved[key] = None
+                elif _reuse_tex_batch(key):
+                    save_current()
+        if len(saved) < len(current):
+            fig = self.figure
+            # Figure and SubFigure both have an axes list; the root owns all axes.
+            while fig is not None and fig.figure is not fig:
+                fig = fig.figure
+            peers: dict[_TexRunKey, None] = {}
+            if fig is not None:
+                for ax in fig.axes:
+                    if not ax.get_visible() or not ax.figure.get_visible():
+                        continue
+                    for label in ax.texts:
+                        if isinstance(label, CurvedText) and label.get_visible():
+                            peers.update(dict.fromkeys(label._tex_run_keys(config)))
+            # Keep figure/axes insertion order even when a later label is
+            # drawn first. A label measured directly might not be in the list.
+            peers.update(dict.fromkeys(current))
+            by_size: dict[float, list[_TexRunKey]] = {}
+            for key in peers:
+                if _tex_run_can_pair(key.chars):
+                    by_size.setdefault(key.size, []).append(key)
+            needed = set(current) - saved.keys()
+            for size, keys in by_size.items():
+                limit = max(1, min(_TEX_RUN_CACHE_SIZE, _TEX_BATCH_MAX_RUNS,
+                                  int(_TEX_BATCH_HEIGHT_PT / (size + 2))))
+                for start in range(0, len(keys), limit):
+                    group = keys[start:start + limit]
+                    if needed.intersection(group):
+                        _prefetch_stable_tex_group(group)
+                        save_current()
+                        needed.difference_update(saved)
+        for key, layout in saved.items():
+            _remember_tex_run(key, layout)
 
     def _place_on_curve(self, renderer, curve_px: np.ndarray | None
                         ) -> _Placement | None:

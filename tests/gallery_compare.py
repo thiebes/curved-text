@@ -3,21 +3,21 @@
 # "Development and AI use" section of the README.
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version
+import json
+import os
 from pathlib import Path
 import platform
 import shutil
 import subprocess
+import sys
+import tempfile
 from typing import Optional
 import zlib
 
 import matplotlib as mpl
 from matplotlib import ft2font
 import numpy as np
-from PIL import Image
-
-# Keep in sync with the gallery regeneration instructions in CONTRIBUTING.md.
-REFERENCE_MATPLOTLIB = "3.10.9"
-
+from PIL import Image, features
 
 @dataclass
 class Comparison:
@@ -128,9 +128,9 @@ def rendering_environment() -> str:
         f"Python {platform.python_version()}, {platform.platform()}\n"
         f"{', '.join(packages)}\n"
         f"Backend {mpl.get_backend()}, FreeType {ft2font.__freetype_version__}, "
-        f"zlib {zlib.ZLIB_RUNTIME_VERSION}\n"
-        f"{'; '.join(tools)}\n"
-        f"Gallery reference matplotlib: {REFERENCE_MATPLOTLIB}"
+        f"Python zlib {zlib.ZLIB_RUNTIME_VERSION}, "
+        f"Pillow zlib {features.version('zlib')}\n"
+        f"{'; '.join(tools)}"
     )
 
 
@@ -138,29 +138,114 @@ class GalleryReport:
     """Collect advisory results, optionally retaining evidence for review."""
 
     def __init__(self, directory: Optional[Path] = None):
-        self.directory = directory
+        self.directory = None
+        self.artifact_error = ""
         self.results = []
+        self.base_commit = None
+        self.candidate_commit = os.environ.get("GITHUB_SHA")
+        self.base_error = ""
+        self.base_results = {}
+        self.base_output = None
+        if directory is not None:
+            try:
+                directory.mkdir(parents=True, exist_ok=True)
+                # Never reuse, delete, or mix evidence from a previous run.
+                self.directory = Path(tempfile.mkdtemp(prefix="run-", dir=directory))
+            except Exception as exc:
+                self.artifact_error = f"{type(exc).__name__}: {exc}"
 
-    def record(self, actual: Path, reference: Path) -> None:
+    def prepare_base(self, checkout, output, head_modules, expected_sha=None):
+        """Generate base images once, in the candidate's Python environment."""
+        self.base_output = output
+        try:
+            checkout = checkout.resolve()
+            self.base_commit = subprocess.run(
+                ["git", "-C", str(checkout), "rev-parse", "HEAD"],
+                capture_output=True, text=True, timeout=10, check=True,
+            ).stdout.strip()
+            if expected_sha and self.base_commit != expected_sha:
+                raise RuntimeError(
+                    f"expected base {expected_sha}, got {self.base_commit}"
+                )
+            # No inherited PYTHONPATH pointing at the editable candidate.
+            env = dict(os.environ, PYTHONPATH=str(checkout / "src"))
+            process = subprocess.run(
+                [sys.executable, str(Path(__file__).with_name("gallery_base.py")),
+                 str(checkout), str(output)],
+                cwd=checkout, env=env, capture_output=True, text=True, timeout=180,
+            )
+            if process.returncode:
+                raise RuntimeError(
+                    f"base renderer exited {process.returncode}: "
+                    f"{(process.stderr or process.stdout)[-1500:]}"
+                )
+            self.base_results = json.loads(
+                (output / "manifest.json").read_text(encoding="utf-8")
+            )
+        except Exception as exc:
+            self.base_error = f"{type(exc).__name__}: {exc}"
+            return
+
+        # Use the full candidate inventory, not just the tests selected with
+        # -k, to distinguish a removed example from an unselected test.
+        for name in sorted(set(self.base_results) - set(head_modules)):
+            entry = self.base_results[name]
+            reference = (output / entry["file"]) if "file" in entry else None
+            self._record_result(
+                name, Comparison("removed example", entry.get("error", "")),
+                reference=reference,
+            )
+
+    def record_example(self, name, actual: Path) -> None:
+        """Match a candidate smoke-test output against the base inventory."""
+        if self.base_error:
+            self._record_result(
+                actual.name, Comparison("base unavailable", "see base error above"),
+                actual=actual,
+            )
+            return
+        entry = self.base_results.get(name)
+        if entry is None:
+            self._record_result(
+                actual.name, Comparison("new example", name), actual=actual,
+            )
+        elif "error" in entry:
+            self._record_result(
+                actual.name, Comparison("base render error", entry["error"]),
+                actual=actual,
+            )
+        else:
+            reference = self.base_output / entry["file"]
+            self.record(actual, reference, check_name=True)
+
+    def record(self, actual: Path, reference: Path, *, check_name=False) -> None:
         # Comparison and evidence collection should never turn a successfully
         # rendered gallery image into a failing smoke test.
         try:
             result = compare_images(actual, reference)
+            if check_name and actual.name != reference.name:
+                result.detail = (
+                    f"base filename {reference.name}; {result.status}; {result.detail}"
+                ).rstrip("; ")
+                result.status = "output renamed"
         except Exception as exc:
             result = Comparison("comparison error", f"{type(exc).__name__}: {exc}")
+        self._record_result(actual.name, result, actual=actual, reference=reference)
 
+    def _record_result(self, name, result, *, actual=None, reference=None):
         if self.directory is not None and result.status != "byte-identical":
             try:
-                folder = self.directory / actual.stem
+                folder = self.directory / Path(name).stem
                 folder.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(actual, folder / f"actual{actual.suffix}")
-                if reference.is_file():
+                if actual is not None:
+                    shutil.copyfile(actual, folder / f"actual{actual.suffix}")
+                if reference is not None and reference.is_file():
                     shutil.copyfile(reference, folder / f"reference{reference.suffix}")
                 if result.diff is not None:
                     result.diff.save(folder / f"diff-frame-{result.diff_frame}.png")
             except Exception as exc:
                 result.detail += f"; artifact error: {type(exc).__name__}: {exc}"
-        line = f"[{result.status}] {actual.name}: {result.detail}".rstrip(": ")
+        line = f"[{result.status}] {name}: {result.detail}".rstrip(": ")
         self.results.append((result.status, line))
 
     def summary(self) -> str:
@@ -171,10 +256,23 @@ class GalleryReport:
                 f"Rendering environment unavailable: {type(exc).__name__}: {exc}"
             )
         identical = sum(status == "byte-identical" for status, _ in self.results)
-        return "\n".join([
+        lines = [
             "Gallery image comparison (advisory; differences do not fail tests)",
             environment,
+        ]
+        if self.base_commit:
+            lines.append(f"Base commit: {self.base_commit}")
+        if self.candidate_commit:
+            lines.append(f"Candidate commit: {self.candidate_commit}")
+        if self.base_error:
+            lines.append(f"Base render unavailable: {self.base_error}")
+        if self.artifact_error:
+            lines.append(f"Gallery artifact error: {self.artifact_error}")
+        if self.directory is not None:
+            lines.append(f"Evidence directory: {self.directory}")
+        lines.extend([
             f"{identical}/{len(self.results)} byte-identical; "
             f"{len(self.results) - identical} flagged for review.",
             *(line for _, line in self.results),
-        ]) + "\n"
+        ])
+        return "\n".join(lines) + "\n"

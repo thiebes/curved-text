@@ -10,7 +10,7 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - An authorship policy, contributor acknowledgments, and guidance on citing
   specific releases.
 - Advisory CI comparisons of gallery images and animations flag differences
-  from committed references without failing rendering tests
+  from the PR base commit rendered in the same environment, without failing tests
   ([#94](https://github.com/thiebes/curved-text/issues/94)).
 
 ## 0.9.2

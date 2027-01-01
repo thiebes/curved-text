@@ -35,6 +35,13 @@ consideration or reconsideration of their authorship status.
 Individuals offered authorship must consent to being listed and may specify
 their preferred citation name and, optionally, their ORCID.
 
+## Authorship order
+
+The founding and principal developer is listed first. Subsequent authors are
+listed in the order in which they first qualified for authorship. This order
+provides continuity across releases and does not rank the relative significance
+of authors' contributions.
+
 The author list is maintained consistently across the project's citation and
 publication metadata.
 

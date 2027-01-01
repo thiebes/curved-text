@@ -470,6 +470,11 @@ one.
 - **Axis limits:** The label does not change the data limits. Plot the curve
   first, or set the limits yourself.
 - **Text:** One line. A newline in the string is not a line break.
+- **Font features and language** apply to plain text outside usetex from
+  matplotlib 3.11. For example, `fontfeatures=["-kern"]` turns off kerning.
+  Each character has its own outline, so ligatures and contextual alternates
+  that need neighboring characters do not apply. Feature subranges are
+  unsupported.
 - **`pos`:** `pos` is a fraction of the curve you pass in, including any part
   outside the axes limits: pass the visible piece of the curve. A value outside
   0 to 1 places the anchor on the straight extension beyond an end; a value far

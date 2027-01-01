@@ -3,6 +3,15 @@
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+
+- On matplotlib 3.11 and later, plain text outside usetex honors
+  `fontfeatures` and `language` when choosing glyphs and spacing them.
+  For example, `fontfeatures=["-kern"]` now leaves "AV" unkerned
+  ([#38](https://github.com/thiebes/curved-text/issues/38)).
+
 ## 0.9.1
 
 ### Fixed

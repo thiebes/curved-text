@@ -9,8 +9,10 @@ import inspect
 import itertools
 import math
 import numbers
+import os
 import re
 import unicodedata
+import weakref
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 import matplotlib as mpl
@@ -151,9 +153,9 @@ _text_to_path = TextToPath()
 _LAYOUT_TAKES_FEATURES = "features" in inspect.signature(
     TextToPath.get_glyphs_with_font).parameters
 
-# Kerns cached per font and character pair. A label's pairs recur on every draw
-# and across labels, but the pairs a session can meet are unbounded.
-_KERN_CACHE_SIZE = 4096
+# Advances and kerns recur on every draw and across labels, but the characters
+# and pairs a session can meet are unbounded.
+_LAYOUT_CACHE_SIZE = 4096
 
 # Bidirectional classes of right-to-left characters. Curved labels draw
 # characters in logical order, so a kern would land on the wrong pair.
@@ -216,6 +218,13 @@ _TEX_LINE_PROBE = "()gy"
 class _Run(NamedTuple):
     is_math: bool
     text: str
+
+
+class _Shaping(NamedTuple):
+    """The hashable layout options of a plain glyph from matplotlib 3.11."""
+
+    features: tuple[str, ...] | None
+    language: str | tuple[tuple[str, int, int], ...] | None
 
 
 class _TexRunLayout(NamedTuple):
@@ -418,62 +427,195 @@ def _valign_datum(valign: str, lines: _FontLines) -> float:
     return (lines.ascender + lines.descender) / 2.0  # "center"
 
 
-def _kern_units(prop: font_manager.FontProperties, left: str,
-                right: str) -> float:
-    """The kern between two characters of the matplotlib font ``prop`` names,
-    in 1/100-em layout units, as matplotlib's own text layout applies it
-    (:func:`_font_kern_units`)."""
-    return _font_kern_units(font_manager.findfont(prop), left, right,
-                            mpl.rcParams["text.hinting_factor"],
-                            mpl.rcParams["text.kerning_factor"])
+class _LayoutFont(NamedTuple):
+    """The font selection and rcParams that key matplotlib's font objects."""
+
+    paths: str | tuple[str, ...]
+    hinting_factor: int | None
+    kerning_factor: int | None
+    last_resort: bool
 
 
-@functools.lru_cache(maxsize=_KERN_CACHE_SIZE)
-def _font_kern_units(fname: str, left: str, right: str, hinting_factor: Any,
-                     kerning_factor: Any) -> float:
-    """The kern between two characters of the font file ``fname``, in 1/100-em
-    layout units: how far kerning alone moves the right glyph in matplotlib's
-    own layout of the pair.
+@functools.lru_cache(maxsize=128)
+def _fallback_paths(prop: font_manager.FontProperties, _key: tuple) -> tuple[str, ...]:
+    """Resolve the same ordered faces as TextToPath on matplotlib 3.11+."""
+    # HarfBuzz can decompose a character in an earlier face even when
+    # only a later face has a direct mapping for it.
+    manager = font_manager.fontManager
+    return tuple(manager._find_fonts_by_props(prop))  # type: ignore[attr-defined]
 
-    Taking it from matplotlib's layout, rather than from the font's ``kern``
-    table, follows whichever source matplotlib kerns from: the ``kern`` table up
-    to 3.10, and the GPOS table through HarfBuzz from 3.11, where many fonts
-    keep their only kerning or a different one. Before 3.11 the layout sets the
-    right glyph at the left glyph's unhinted advance plus the kern. From 3.11
-    the layout also shapes the pair (it reorders right-to-left text, picks
-    Arabic joining forms, attaches combining marks, hides format characters
-    such as the soft hyphen, and rounds advances), so the kern is the
-    difference between the pair laid out with and without the ``kern``
-    feature, which cancels the rest.
 
-    Zero when the font lacks either character, when the layout does not yield
-    one glyph per character (a ligature), and for right-to-left characters.
-    ``hinting_factor`` and ``kerning_factor`` are the rcParams of those names:
-    matplotlib keys its font objects on them and, before 3.11, kerns through
-    them, so they key this cache too.
+def _family_aliases() -> tuple[tuple[str, ...], ...]:
+    """Generic family alias lists from ``rcParams``."""
+    rc = mpl.rcParams
+    return (tuple(rc["font.serif"]), tuple(rc["font.sans-serif"]),
+            tuple(rc["font.cursive"]), tuple(rc["font.fantasy"]),
+            tuple(rc["font.monospace"]))
+
+
+def _metrics_state(
+    aliases: tuple[tuple[str, ...], ...] | None = None,
+) -> tuple:
+    """``rcParams`` that affect plain-text metrics without changing
+    ``FontProperties``."""
+    rc = mpl.rcParams
+    if aliases is None:
+        aliases = _family_aliases()
+    return (*aliases, rc["text.hinting"],
+            rc["pdf.use14corefonts"], rc["ps.useafm"])
+
+
+def _layout_font(
+    prop: font_manager.FontProperties,
+    aliases: tuple[tuple[str, ...], ...] | None = None,
+) -> _LayoutFont:
+    """Share a font search across glyphs and repeated layout checks."""
+    paths: str | tuple[str, ...]
+    if _LAYOUT_TAKES_FEATURES:
+        # A family alias can change without changing the properties. Also
+        # account for fonts added to the manager and its search directory.
+        fonts = font_manager.fontManager.ttflist
+        if aliases is None:
+            aliases = _family_aliases()
+        search = (*aliases, id(fonts), len(fonts),
+                  os.getenv("MPL_IGNORE_SYSTEM_FONTS"))
+        paths = _fallback_paths(prop.copy(), search)
+    else:
+        paths = font_manager.findfont(prop)
+    return _LayoutFont(paths, mpl.rcParams.get("text.hinting_factor"),
+                       mpl.rcParams.get("text.kerning_factor"),
+                       mpl.rcParams.get("font.enable_last_resort", False))
+
+
+class _MetricsRenderer:
+    """Delegating proxy giving ``Text.get_window_extent`` a distinct renderer
+    identity per font-metrics state so matplotlib's own metrics cache does not
+    serve stale values."""
+
+    __slots__ = ("_renderer", "__weakref__")
+
+    def __init__(self, renderer) -> None:
+        self._renderer = weakref.ref(renderer)
+
+    def __getattr__(self, name: str) -> Any:
+        renderer = self._renderer()
+        if renderer is None:
+            raise RuntimeError("renderer is no longer alive")
+        return getattr(renderer, name)
+
+
+# Per-renderer bounded cache of metric proxies on matplotlib 3.11+.
+# Text.get_window_extent caches metrics by renderer identity and
+# FontProperties alone, so a change to a family alias, hinting, or AFM
+# setting would otherwise leave advances or heights stale.
+_METRICS_CACHE_SIZE = 64
+_metrics_renderers: weakref.WeakKeyDictionary[Any, Any] = (
+    weakref.WeakKeyDictionary())
+
+
+def _metrics_renderer(
+    renderer, layout: _LayoutFont,
+    aliases: tuple[tuple[str, ...], ...] | None = None,
+):
+    """A cached weakref proxy for ``renderer`` whose identity changes with
+    generic family aliases, hinting, AFM settings, and ``layout``."""
+    try:
+        lookup = _metrics_renderers.get(renderer)
+    except TypeError:
+        return renderer
+    if lookup is None:
+        renderer_ref = weakref.ref(renderer)
+
+        @functools.lru_cache(maxsize=_METRICS_CACHE_SIZE)
+        def _proxy(_key: tuple) -> _MetricsRenderer:
+            current = renderer_ref()
+            assert current is not None
+            return _MetricsRenderer(current)
+
+        _metrics_renderers[renderer] = lookup = _proxy
+    return lookup((*_metrics_state(aliases), layout))
+
+
+@functools.lru_cache(maxsize=_LAYOUT_CACHE_SIZE)
+def _shaped_advance_units(layout: _LayoutFont, char: str,
+                          shaping: _Shaping) -> float | None:
+    """The unhinted advance of a substitute glyph, or None if unchanged.
+
+    Text measures without the layout options. Keep that measurement, including
+    the renderer's rounding, unless shaping changes the advance itself.
+    """
+    from matplotlib.ft2font import LoadFlags  # available from matplotlib 3.10
+
+    font = font_manager.get_font(layout.paths)
+    font.set_size(_text_to_path.FONT_SCALE, _text_to_path.DPI)
+    font.set_text(char, flags=LoadFlags.NO_HINTING)
+    ordinary, _ = font.get_width_height()
+    font.set_text(char, flags=LoadFlags.NO_HINTING, **shaping._asdict())
+    advance, _ = font.get_width_height()
+    if advance == ordinary:
+        return None
+    return advance / 64 * _layout_units(_text_to_path)  # 26.6 fixed point
+
+
+def _kern_units(left: _PlainGlyph, right: _PlainGlyph) -> float:
+    """The kern between adjacent plain glyphs in 1/100-em layout units."""
+    prop = left.get_fontproperties()
+    if _LAYOUT_TAKES_FEATURES and prop != right.get_fontproperties():
+        return 0.0
+    return _font_kern_units(_layout_font(prop), left._char, right._char,
+                            left._shaping(), right._shaping())
+
+
+@functools.lru_cache(maxsize=_LAYOUT_CACHE_SIZE)
+def _font_kern_units(layout: _LayoutFont, left: str, right: str,
+                     first: _Shaping | None, second: _Shaping | None) -> float:
+    """How far kerning alone moves the right glyph in matplotlib's layout.
+
+    Up to 3.10 FreeType places it at the left glyph's unhinted advance plus
+    the kern. From 3.11 HarfBuzz also shapes the text, so compare the pair
+    with and without kerning, keeping the language and other features fixed.
+    The label draws its glyphs separately. A kern for a ligature or a
+    contextual substitution would move a different glyph.
     """
     if any(unicodedata.bidirectional(c) in _RTL_CLASSES for c in (left, right)):
         return 0.0
-    font = font_manager.get_font(fname)
-    if not font.get_char_index(ord(left)) or not font.get_char_index(ord(right)):
-        return 0.0
+    font = font_manager.get_font(layout.paths)
     font.set_size(_text_to_path.FONT_SCALE, _text_to_path.DPI)
     pair = left + right
-    kerned = _text_to_path.get_glyphs_with_font(font, pair)[0]
-    if _LAYOUT_TAKES_FEATURES:
-        unkerned = _text_to_path.get_glyphs_with_font(  # type: ignore[call-arg]
-            font, pair, features=("-kern",))[0]
-    else:
-        unkerned = kerned
+    if not _LAYOUT_TAKES_FEATURES:
+        if not font.get_char_index(ord(left)) or not font.get_char_index(ord(right)):
+            return 0.0
+        kerned = _text_to_path.get_glyphs_with_font(font, pair)[0]
+        if len(kerned) != 2:
+            return 0.0
+        # FreeType's linear advance is unhinted, in 16.16 fixed point.
+        advance = font.load_char(ord(left)).linearHoriAdvance / 65536
+        return (kerned[1][1] - advance) * _layout_units(_text_to_path)
+
+    first = first or _Shaping(None, None)
+    second = second or _Shaping(None, None)
+    if first.features != second.features:
+        return 0.0
+    options = first._asdict()
+    if first.language != second.language:
+        # Index ranges in this pair. Let the layout decide whether the
+        # tags denote different languages.
+        options["language"] = tuple(
+            (tag, i, i + 1) for i, tag in enumerate((first.language, second.language))
+            if isinstance(tag, str))
+    kerned = _text_to_path.get_glyphs_with_font(font, pair, **options)[0]
+    options["features"] = (first.features or ()) + ("-kern",)
+    unkerned = _text_to_path.get_glyphs_with_font(font, pair, **options)[0]
     if len(kerned) != 2 or len(unkerned) != 2:
         return 0.0
-    _, x_kerned, _, _ = kerned[1]
-    if _LAYOUT_TAKES_FEATURES:
-        _, x_unkerned, _, _ = unkerned[1]
-    else:
-        # FreeType's linear advance is unhinted, in 16.16 fixed point.
-        x_unkerned = font.load_char(ord(left)).linearHoriAdvance / 65536
-    return (x_kerned - x_unkerned) * _layout_units(_text_to_path)
+    kern = kerned[1][1] - unkerned[1][1]
+    if not kern:
+        return 0.0
+    for i, (char, shape) in enumerate(((left, first), (right, second))):
+        single = _text_to_path.get_glyphs_with_font(font, char, **shape._asdict())[0]
+        if len(single) != 1 or not single[0][0] == kerned[i][0] == unkerned[i][0]:
+            return 0.0
+    return kern * _layout_units(_text_to_path)
 
 
 class _CurveFrame:
@@ -1355,6 +1497,24 @@ class _PlainGlyph(_OutlineSegment):
         if self.get_usetex():
             self.set_text(_tex_source(char))
 
+    def _shaping(self) -> _Shaping | None:
+        """Layout options for the character drawn on its own."""
+        if _LAYOUT_TAKES_FEATURES and not self.get_usetex():
+            features = self.get_fontfeatures()  # type: ignore[attr-defined]
+            language = self.get_language()  # type: ignore[attr-defined]
+            if features or language:
+                return _Shaping(features, language or None)
+        return None
+
+    def _content_key(self) -> tuple:
+        key = super()._content_key()
+        if _LAYOUT_TAKES_FEATURES and not self.get_usetex():
+            # FontPath includes the face index but cannot be unpickled with
+            # a figure. Keep its hash here, as for the font properties above.
+            layout = _layout_font(self.get_fontproperties())
+            return (*key, hash(layout), self._shaping())
+        return key
+
     def _run_layout(self) -> _TexRunLayout | None:
         """This glyph's run typeset in one LaTeX pass, or None without usetex or
         when the run's characters are typeset one at a time."""
@@ -1365,12 +1525,29 @@ class _PlainGlyph(_OutlineSegment):
 
     def _size_px(self, renderer) -> tuple[float, float]:
         run = self._run_layout()
-        if run is None:
+        if run is not None:
+            size = self.get_fontproperties().get_size_in_points()
+            px_per_unit = _px_per_unit(renderer, size)
+            return (run.widths[self._index] * px_per_unit,
+                    run.heights[self._index] * px_per_unit)
+        if not _LAYOUT_TAKES_FEATURES or self.get_usetex():
             return super()._size_px(renderer)
-        size = self.get_fontproperties().get_size_in_points()
-        px_per_unit = _px_per_unit(renderer, size)
-        return (run.widths[self._index] * px_per_unit,
-                run.heights[self._index] * px_per_unit)
+        prop = self.get_fontproperties()
+        aliases = _family_aliases()
+        layout = _layout_font(prop, aliases)
+        previous = getattr(self, "_renderer", None)
+        try:
+            width, height = super()._size_px(
+                _metrics_renderer(renderer, layout, aliases))
+        finally:
+            if hasattr(self, "_renderer"):
+                self._renderer = previous  # type: ignore[attr-defined]
+        shaping = self._shaping()
+        if shaping is not None:
+            advance = _shaped_advance_units(layout, self._char, shaping)
+            if advance is not None:
+                width = advance * _px_per_unit(renderer, prop.get_size_in_points())
+        return width, height
 
     def _tex_kern_units(self) -> float:
         """TeX's kern from this glyph toward the next character of its run, in
@@ -1401,7 +1578,10 @@ class _PlainGlyph(_OutlineSegment):
             verts, codes = converter.get_text_path(prop, text, ismath="TeX")
         else:
             converter = _text_to_path
-            verts, codes = converter.get_text_path(prop, text, ismath=False)
+            shaping = self._shaping()
+            options = shaping._asdict() if shaping is not None else {}
+            verts, codes = converter.get_text_path(prop, text, ismath=False,
+                                                   **options)
         verts = np.asarray(verts, float) * _layout_units(converter)
         return verts, np.asarray(codes, dtype=Path.code_type)
 
@@ -1585,7 +1765,12 @@ class CurvedText(mtext.Text):
         The font ones, ``fontsize``, ``fontfamily``, ``fontproperties``,
         ``fontstyle``, ``fontweight``, ``math_fontfamily``, ``parse_math``, and
         ``usetex``, apply to every glyph and every math run when the label is
-        made. ``color``, ``alpha``, ``path_effects``, ``snap``,
+        made. From matplotlib 3.11, ``fontfeatures`` and ``language`` apply to
+        plain glyphs, their advances and their kerning outside usetex.
+        Language ranges count characters in the label, including math
+        delimiters. Each character has its own outline, so ligatures,
+        contextual alternates and feature subranges are unsupported.
+        ``color``, ``alpha``, ``path_effects``, ``snap``,
         ``sketch_params``, ``url``, ``gid``, and the clipping properties belong
         to the label and pass to its glyphs at every draw, so their setters act
         after construction too. The color, alpha, and path effects do not pass
@@ -1820,6 +2005,19 @@ class CurvedText(mtext.Text):
         first = int(np.argmax(finite))
         super().__init__(_at_position(x, first), _at_position(y, first), " ",
                          **kwargs)
+        runs = (_split_runs(text) if self.get_parse_math()
+                else [_Run(False, text)])
+        # Language ranges index the whole label, including math delimiters.
+        # Resolve them before splitting plain runs into one-character texts.
+        languages: list[str | None] | None = None
+        if _LAYOUT_TAKES_FEATURES and not self.get_usetex():
+            language = self.get_language()  # type: ignore[attr-defined]
+            if isinstance(language, tuple):
+                languages = [None] * sum(len(run.text) for run in runs)
+                for tag, start, end in language:
+                    if not 0 <= start <= end <= len(languages):
+                        raise ValueError(f"invalid language range [{start}, {end})")
+                    languages[start:end] = [tag] * (end - start)
         self._cx, self._cy = curve
         # The converted curve, kept until either axis's units change, as
         # matplotlib's lines keep theirs: converting a long curve of datetime
@@ -1854,8 +2052,6 @@ class CurvedText(mtext.Text):
         self._extent_cache: Bbox | None = None
         self._glyph_box_cache: tuple[Bbox, ...] | None = None
         self._segments: list[_OutlineSegment] = []
-        runs = (_split_runs(text) if self.get_parse_math()
-                else [_Run(False, text)])
         # Two keywords reach the label only. ``visible``: matplotlib measures
         # a hidden text as an empty box, so a segment made hidden would be
         # sized wrongly the first time the label is shown. ``rasterized``:
@@ -1866,13 +2062,19 @@ class CurvedText(mtext.Text):
         # draw.
         segment_kwargs = {key: value for key, value in kwargs.items()
                           if key not in _LABEL_ONLY_KEYWORDS}
+        run_start = 0
         for run in runs:
             if run.is_math:
                 self._segments.append(_MathRun(run.text, **segment_kwargs))
-                continue
-            for index, ch in enumerate(run.text):
-                self._segments.append(
-                    _PlainGlyph(ch, run.text, index, **segment_kwargs))
+            else:
+                for index, ch in enumerate(run.text):
+                    options = segment_kwargs
+                    if languages is not None:
+                        # None would pick up text.language again in a gap.
+                        options = dict(segment_kwargs,
+                                       language=languages[run_start + index] or ())
+                    self._segments.append(_PlainGlyph(ch, run.text, index, **options))
+            run_start += len(run.text)
         # The parts belong to the label, not to the axes, so the axes never
         # draws or measures one; each needs the figure to measure its text.
         for part in self._parts():
@@ -1933,7 +2135,7 @@ class CurvedText(mtext.Text):
                 if left.get_usetex():
                     kern = left._tex_kern_units()
                 else:
-                    kern = _kern_units(prop, left._char, right._char)
+                    kern = _kern_units(left, right)
                 kerns[i] = kern * px_per_unit
         return kerns
 
@@ -2159,6 +2361,7 @@ class CurvedText(mtext.Text):
         and position), and each segment's text, font, and usetex setting."""
         return (type(renderer), id(renderer), renderer.points_to_pixels(1.0),
                 None if curve_px is None else curve_px.tobytes(),
+                _metrics_state() if _LAYOUT_TAKES_FEATURES else None,
                 tuple(seg._content_key() for seg in self._segments))
 
     def _label_extent(self, renderer) -> Bbox:

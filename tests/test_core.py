@@ -23,6 +23,7 @@ import matplotlib.dates as mdates
 import matplotlib.font_manager as font_manager
 import matplotlib.patheffects as pe
 import matplotlib.pyplot as plt
+import matplotlib.text as mtext
 import matplotlib.ticker as mticker
 import matplotlib.units as munits
 import numpy as np
@@ -30,7 +31,8 @@ import pandas as pd
 import pytest
 from matplotlib.backend_bases import MouseEvent
 from matplotlib.backends.backend_agg import RendererAgg
-from matplotlib.backends.backend_pdf import FigureCanvasPdf
+from matplotlib.backends.backend_pdf import FigureCanvasPdf, PdfFile, RendererPdf
+from matplotlib.backends.backend_ps import RendererPS
 from matplotlib.path import Path
 from matplotlib.testing import jpl_units
 from matplotlib.texmanager import TexManager
@@ -46,6 +48,9 @@ from curved_text._core import (
 needs_latex = pytest.mark.skipif(
     shutil.which("latex") is None or shutil.which("kpsewhich") is None,
     reason="usetex needs a LaTeX installation")
+
+needs_shaping = pytest.mark.skipif(
+    not _core._LAYOUT_TAKES_FEATURES, reason="needs matplotlib 3.11")
 
 # TeX's ten special characters, plus the three that the default OT1 encoding
 # typesets as other glyphs ("<" as an inverted "!"). Listed here, not read from
@@ -1161,6 +1166,304 @@ def test_plain_glyphs_are_kerned_as_matplotlib_lays_out_text(family, pair,
     if family == "DejaVu Sans":  # kerned by every supported matplotlib
         assert ours - ours_ref < -1.0
     assert ours - ours_ref == pytest.approx(matplotlibs - matplotlibs_ref, abs=0.01)
+
+
+@needs_shaping
+@pytest.mark.parametrize("family, pair, feature", [
+    ("DejaVu Sans", "AV", "-kern"),
+    ("DejaVu Sans", "Ta", "salt"),
+    (["STIXSizeOneSym", "DejaVu Sans"], "AV", "-kern"),
+])
+def test_plain_pair_kern_follows_fontfeatures(family, pair, feature):
+    # In DejaVu Sans the stylistic alternate for "a" has no kern with "T".
+    # Draw the ordinary pair first so its cached kern must not be reused.
+    def kern(features):
+        fig, ct = _flat_label(pair, fontsize=30, fontfamily=family,
+                              fontfeatures=features)
+        first = ct._kerns_px(fig.canvas.get_renderer())[0]
+        plt.close(fig)
+        return first
+
+    assert kern(None) < -1.0
+    assert kern([feature]) == 0.0
+
+
+@needs_shaping
+@pytest.mark.parametrize("char, kwargs", [
+    ("a", {"fontfeatures": ["salt"]}),
+    ("б", {"language": "sr"}),
+])
+def test_plain_outline_follows_fontfeatures_and_language(char, kwargs):
+    # DejaVu Sans ships both a stylistic alternate and a Serbian form.
+    fig, ct = _flat_label(char, fontfamily="DejaVu Sans", **kwargs)
+    glyph, = ct._segments
+    verts, codes = _text_to_path.get_text_path(
+        glyph.get_fontproperties(), char, features=glyph.get_fontfeatures(),
+        language=glyph.get_language())
+    actual, actual_codes = glyph._outline_units()
+    expected = np.asarray(verts) * _layout_units(_text_to_path)
+    np.testing.assert_array_equal(actual, expected)
+    np.testing.assert_array_equal(actual_codes, codes)
+    glyph.set_fontfeatures(None)
+    glyph.set_language(None)
+    _draw(fig)
+    assert not np.array_equal(glyph._outline_units()[0], actual)
+    plt.close(fig)
+
+
+@needs_shaping
+@pytest.mark.parametrize("char, family, kwargs", [
+    ("J", "DejaVu Sans", {"fontfeatures": ["salt"]}),
+    ("J", ["STIXSizeOneSym", "DejaVu Sans"], {"fontfeatures": ["salt"]}),
+    ("г", "DejaVu Serif", {"fontstyle": "italic", "language": "sr"}),
+])
+def test_plain_advance_follows_fontfeatures_and_language(char, family, kwargs):
+    # The alternate J is wider and the Serbian italic letter narrower.
+    # Compare the distance between two copies with the whole pair's layout.
+    fig, ct = _flat_label(char * 2, fontsize=30, fontfamily=family, **kwargs)
+    renderer = fig.canvas.get_renderer()
+    first, second = ct._segments
+    prop = first.get_fontproperties().copy()
+    if isinstance(family, list):
+        prop.set_family(family[-1])  # STIXSizeOneSym has no J.
+    font = font_manager.get_font(font_manager.findfont(prop))
+    font.set_size(_text_to_path.FONT_SCALE, _text_to_path.DPI)
+    glyphs = _text_to_path.get_glyphs_with_font(
+        font, char * 2, features=ct.get_fontfeatures(), language=ct.get_language())[0]
+    distance = _place_of(ct, second).s_left - _place_of(ct, first).s_left
+    expected = (glyphs[1][1] - glyphs[0][1]) * _px_per_unit(renderer, 30)
+    assert distance == pytest.approx(expected, abs=0.01)
+    if char == "J":
+        assert (_path(ct, first, renderer).get_extents().x1
+                < _path(ct, second, renderer).get_extents().x0)
+    plt.close(fig)
+
+
+@needs_shaping
+def test_fallback_search_is_reused_until_a_family_alias_changes(caplog):
+    with mpl.rc_context({"font.sans-serif": ["DejaVu Sans"]}):
+        fig, ct = _flat_label("AV", fontsize=30,
+                              fontfamily=["MissingFace", "sans-serif"])
+        renderer = fig.canvas.get_renderer()
+        assert ct._kerns_px(renderer)[0] < -1.0
+        caplog.clear()
+        ct.get_window_extent(renderer)
+        assert "MissingFace" not in caplog.text
+        mpl.rcParams["font.sans-serif"] = ["DejaVu Sans Mono"]
+        assert ct._kerns_px(renderer)[0] == 0.0
+        plt.close(fig)
+
+
+def _text_size(text, *, backend="agg"):
+    """Measure an independent matplotlib Text on a fresh renderer."""
+    fig = plt.figure(dpi=72 if backend != "agg" else 100)
+    artist = mtext.Text(0, 0, text, fontsize=30, fontfamily="sans-serif")
+    artist.set_figure(fig)
+    if backend == "pdf":
+        pdf = PdfFile(io.BytesIO())
+        try:
+            extent = artist.get_window_extent(RendererPdf(pdf, 72, 100, 100))
+        finally:
+            pdf.close()
+    elif backend == "ps":
+        extent = artist.get_window_extent(RendererPS(100, 100, io.StringIO()))
+    else:
+        extent = artist.get_window_extent(fig.canvas.get_renderer())
+    plt.close(fig)
+    return extent.width, extent.height
+
+
+@needs_shaping
+def test_plain_metrics_refresh_with_independent_text():
+    # Alias switches refresh advances, heights, and placement without overlap
+    # or leaving the proxy in _renderer.
+    with mpl.rc_context({"figure.dpi": 100,
+                         "font.sans-serif": ["DejaVu Sans Mono"],
+                         "text.hinting": "auto"}):
+        fig, ct = _flat_label("mmm", fontsize=30, fontfamily="sans-serif")
+        renderer = fig.canvas.get_renderer()
+        mono = _text_size("m")
+        assert ct._segments[0]._size_px(renderer) == pytest.approx(mono)
+
+        mpl.rcParams["font.sans-serif"] = ["DejaVu Sans"]
+        measured = ct.get_window_extent(renderer)
+        _draw(fig)
+        sans = _text_size("m")
+        assert sans[0] > mono[0]
+        assert ct._segments[0]._size_px(renderer) == pytest.approx(sans)
+        assert not isinstance(ct._segments[0]._renderer, _core._MetricsRenderer)
+        boxes = [_path(ct, seg, renderer).get_extents() for seg in ct._segments]
+        assert boxes[0].x1 < boxes[1].x0 and boxes[1].x1 < boxes[2].x0
+        ref_fig, ref_ct = _flat_label("mmm", fontsize=30,
+                                      fontfamily="sans-serif")
+        np.testing.assert_allclose(
+            measured.extents,
+            ref_ct.get_window_extent(ref_fig.canvas.get_renderer()).extents)
+        plt.close(ref_fig)
+
+        # Hinting changes invalidate cached placement and glyph metrics too.
+        mpl.rcParams["text.hinting"] = "none"
+        ct.get_window_extent(renderer)
+        unhinted = _text_size("m")
+        assert unhinted[0] != sans[0]
+        assert ct._segments[0]._size_px(renderer) == pytest.approx(unhinted)
+        assert _place_of(ct, ct._segments[0]).width_px == pytest.approx(
+            unhinted[0])
+        plt.close(fig)
+
+    # Tall glyphs keep height in sync with independent Text after alias switch.
+    with mpl.rc_context({"figure.dpi": 100, "font.sans-serif": ["DejaVu Sans"]}):
+        fig, ct = _flat_label("Åm", fontsize=30, fontfamily="sans-serif",
+                              box=True)
+        renderer = fig.canvas.get_renderer()
+        mpl.rcParams["font.sans-serif"] = ["STIXGeneral"]
+        _draw(fig)
+        for ch, seg in zip("Åm", ct._segments):
+            assert seg._size_px(renderer) == pytest.approx(_text_size(ch))
+        plt.close(fig)
+
+    # PDF and PS AFM backends keep AFM line metrics and AFM alias fallback.
+    with mpl.rc_context({"pdf.use14corefonts": True, "ps.useafm": True,
+                         "font.sans-serif": ["DejaVu Sans", "Helvetica"]}):
+        fig, ct = _flat_label("m", fontsize=30, fontfamily="sans-serif")
+        seg = ct._segments[0]
+        assert seg._size_px(RendererPS(100, 100, io.StringIO())) == pytest.approx(
+            _text_size("m", backend="ps"))
+        pdf = PdfFile(io.BytesIO())
+        try:
+            r_pdf = RendererPdf(pdf, 72, 100, 100)
+            helv = _text_size("m", backend="pdf")
+            assert seg._size_px(r_pdf) == pytest.approx(helv)
+            ct.get_window_extent(r_pdf)
+            mpl.rcParams["font.sans-serif"] = ["DejaVu Sans", "Courier"]
+            cour = _text_size("m", backend="pdf")
+            assert cour[0] < helv[0]
+            assert seg._size_px(r_pdf) == pytest.approx(cour)
+            ct.get_window_extent(r_pdf)
+            assert _place_of(ct, seg).width_px == pytest.approx(cour[0])
+        finally:
+            pdf.close()
+        plt.close(fig)
+
+
+@pytest.fixture
+def decomposing_family(monkeypatch, tmp_path):
+    """A first face that builds accented letters from several glyphs."""
+    from fontTools.feaLib.builder import addOpenTypeFeaturesFromString
+    from fontTools.ttLib import TTFont
+
+    path = tmp_path / "decomposing.ttf"
+    with TTFont(font_manager.findfont("DejaVu Sans")) as font:
+        for table in font["cmap"].tables:
+            for char in "ΎÀŴ":
+                table.cmap.pop(ord(char), None)
+        for tag in ("GSUB", "GPOS", "kern"):
+            if tag in font:
+                del font[tag]
+        for name in font["name"].names:
+            if name.nameID == 6:  # Glyph identities include the PostScript name.
+                name.string = "DecomposingSans".encode(name.getEncoding())
+        # Only TV kerns. In the pair AV the A is replaced by a T.
+        addOpenTypeFeaturesFromString(font, """
+            feature calt { sub A' V by T; } calt;
+            feature kern { pos T V -200; } kern;
+        """)
+        font.save(path)
+
+    manager = font_manager.fontManager
+    entry = font_manager.FontEntry(fname=str(path), name="Decomposing Sans",
+                                   size="scalable")
+    # Include the temporary font even in a run restricted to bundled fonts.
+    monkeypatch.delenv("MPL_IGNORE_SYSTEM_FONTS", raising=False)
+    monkeypatch.setattr(manager, "ttflist", [*manager.ttflist, entry])
+    yield [entry.name, "DejaVu Sans"]
+    manager._findfont_cached.cache_clear()
+    font_manager._get_font.cache_clear()  # Release the temporary file on Windows.
+    _core._fallback_paths.cache_clear()
+
+
+@needs_shaping
+def test_decomposed_advance_preserves_renderer_rounding(decomposing_family):
+    # Only the second face has a wider alternate for this character. The
+    # first face supplies both outlines by composing an upsilon and an accent.
+    def width(family, features):
+        fig, ct = _flat_label("Ύ", fontsize=30, fontfamily=family,
+                              fontfeatures=features)
+        glyph, = ct._segments
+        result = glyph._size_px(fig.canvas.get_renderer())[0]
+        plt.close(fig)
+        return result
+
+    reverse = decomposing_family[::-1]
+    assert width(reverse, ["aalt"]) != width(reverse, None)
+    assert width(decomposing_family, ["aalt"]) == width(decomposing_family, None)
+
+
+@needs_shaping
+@pytest.mark.parametrize("pair", ["ÀŴ", "AV"])
+def test_pair_kern_requires_the_individually_drawn_glyphs(decomposing_family, pair):
+    def kern(text, family):
+        fig, ct = _flat_label(text, fontsize=30, fontfamily=family)
+        result = ct._kerns_px(fig.canvas.get_renderer())[0]
+        plt.close(fig)
+        return result
+
+    if pair == "ÀŴ":
+        # The second face kerns the two precomposed letters. The first
+        # resolves both by decomposition, so its layout has four glyphs.
+        assert kern(pair, decomposing_family[::-1]) < -1.0
+    else:
+        # Even two glyphs can differ from those drawn separately.
+        assert kern("TV", decomposing_family) < -1.0
+    assert kern(pair, decomposing_family) == 0.0
+
+
+@needs_shaping
+@pytest.mark.parametrize("text, language, expected", [
+    ("aб", [("en", 0, 1), ("sr", 1, 2)], ["sr"]),
+    ("aб", [("sr", 1, 2)], ["sr"]),
+    ("бб", [("sr", 0, 1)], ["sr", None]),
+    ("бб", [("sr", 0, 2), ("ru", 1, 2)], ["sr", "ru"]),
+    ("a$x$б", [("sr", 4, 5)], ["sr"]),
+    (r"\$б", [("sr", 1, 2)], ["sr"]),
+])
+def test_language_ranges_choose_the_glyph_at_each_position(text, language, expected):
+    fig, ct = _flat_label(text, fontfamily="DejaVu Sans", language=language)
+    glyphs = [seg for seg in ct._segments if seg.get_text() == "б"]
+    assert len(glyphs) == len(expected)
+    for glyph, lang in zip(glyphs, expected):
+        verts, _ = _text_to_path.get_text_path(
+            glyph.get_fontproperties(), "б", language=lang)
+        np.testing.assert_array_equal(glyph._outline_units()[0], verts)
+    plt.close(fig)
+
+
+@needs_shaping
+@pytest.mark.parametrize("text, language, kerned", [
+    ("XAV", [("sr", 0, 1)], True),
+    ("XAV", [("en", 0, 1), ("sr", 1, 3)], True),
+    ("AV", [("sr", 0, 1), ("en", 1, 2)], False),
+    ("AV", [("sr", 0, 1), ("sr", 1, 2)], True),
+    ("AV", [("en", 0, 1), ("EN", 1, 2)], True),
+])
+def test_language_ranges_split_kerning_only_at_a_change(text, language, kerned):
+    fig, ct = _flat_label(text, fontsize=30, fontfamily="DejaVu Sans",
+                          language=language)
+    kern = ct._kerns_px(fig.canvas.get_renderer())[-2]
+    if kerned:
+        assert kern < -1.0
+    else:
+        assert kern == 0.0
+    plt.close(fig)
+
+
+@needs_shaping
+def test_bad_language_range_leaves_no_label():
+    fig, ax = plt.subplots()
+    with pytest.raises(ValueError, match="language"):
+        curved_text(ax, [0, 1], [0, 0], "AV", language=[("sr", 1, 3)])
+    assert not ax.texts
+    plt.close(fig)
 
 
 @pytest.mark.parametrize("text, kwargs", [

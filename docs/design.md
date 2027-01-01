@@ -189,6 +189,8 @@ All code lives in `src/curved_text/_core.py`.
   - `_outline_units()` returns the segment's outline `(vertices, codes)` in
     1/100-em units, baseline at `v = 0`, memoized per text, font properties, and
     usetex setting. It calls the subclass's `_build_outline` on a cache miss.
+    From matplotlib 3.11 the plain glyph layout and its cache key also use
+    the ordered font fallback chain, `fontfeatures` and `language`.
     `_PlainGlyph` reads the outline from `TextToPath.get_text_path`, or under
     usetex from its run (see the LaTeX section), whose cache it then uses;
     `_MathRun` from `TextToPath.get_glyphs_mathtext` (or `get_glyphs_tex` under
@@ -215,6 +217,11 @@ All code lives in `src/curved_text/_core.py`.
   segments and returns a `_Placement`, and its `draw` draws the casing and then
   each segment at its place. The list is named `_segments`, since elements are
   characters and runs alike.
+  A `language` range counts characters across these runs, including math
+  delimiters and counting an escaped dollar sign in plain text once. Each
+  plain glyph takes the last language assigned at its position. A pair that
+  spans a boundary passes both languages at their positions in the pair, so
+  matplotlib decides where a language change breaks kerning.
 - Units: the container keeps its own copy of the curve as the caller gave it
   (floats pass through conversion as they are, so converting the caller's
   array would share it) and converts it with the axes' unit converters in
@@ -338,6 +345,23 @@ plain `x`, an exponent extends the run upward without moving its body, and
 
 ## Kerning
 
+From matplotlib 3.11, plain-glyph measurements call `Text.get_window_extent`
+through a weakref-delegating renderer proxy (`_metrics_renderer`) keyed on
+the generic family aliases, hinting, AFM settings, and resolved font chain
+(and restore `_renderer` afterward). This keeps matplotlib's own layout
+metrics, backend AFM support, and cache while avoiding stale measurements
+after an alias or hinting change. A feature or a language can also select a
+glyph with a different advance, which the renderer measures without those
+settings. `_shaped_advance_units` therefore compares the character's unhinted
+advance with and without them through `FT2Font.set_text` and `get_width_height`,
+at the outline scale. If they differ, the shaped advance gives the glyph's
+width. Otherwise the renderer's original rounding stands. The result is
+cached per font selection, character, features and language. Both the
+advance and the kern use the full list of faces in the same order as
+`TextToPath`. For example, an earlier face can supply a letter and its accent
+as two glyphs even when only a later face maps the accented character
+directly. HarfBuzz resolves that choice when it shapes the text.
+
 Each plain character is its own segment, so matplotlib never lays two of them
 out together and never applies the kern between them. Kerning is the
 adjustment of the space between particular pairs of characters. `_kerns_px`
@@ -349,9 +373,11 @@ centered on the span, so the kern stays between the pair it belongs to. Under
 usetex the kern is TeX's, from the glyph's run; see the LaTeX section.
 
 The kern is read from matplotlib's layout of the pair (`_font_kern_units`),
-cached per font file, pair, and the `text.hinting_factor` and
-`text.kerning_factor` rcParams (matplotlib runtime settings) that select
-matplotlib's font object. Reading FreeType's `get_kerning` directly was
+cached per font selection, pair and shaping options. The selection includes
+the ordered faces on matplotlib 3.11 and later, the single font file on
+older versions, and the rcParams that select matplotlib's font object
+(`text.hinting_factor`, `text.kerning_factor` and, where available,
+`font.enable_last_resort`). Reading FreeType's `get_kerning` directly was
 rejected. It reads only the font's `kern` table, which matplotlib uses up to
 3.10. From 3.11 matplotlib lays out text through HarfBuzz, which reads the GPOS
 (glyph positioning) table instead, and many fonts keep their
@@ -367,13 +393,17 @@ How the kern is isolated depends on the version:
   characters such as the soft hyphen, and rounds advances to 1/64 pixel. Each
   of these would read as a kern under the remainder rule; the soft hyphen alone
   pulled the next glyph back over the previous one. The kern is therefore the
-  difference between the pair laid out with and without the `kern` feature,
-  which cancels everything else exactly.
+  difference between the requested layout and the same layout with `-kern`
+  appended to the features. Both layouts keep the label's language and other
+  features, which can change the glyphs in the pair. A pair with kerning
+  already disabled gives zero.
 
-Three cases take no kern: a pair the layout does not set as two glyphs (an
-`fi` ligature), a pair whose font lacks either character, and right-to-left
-characters, which curved labels draw in logical order, so even a real kern
-would land on the wrong pair.
+On matplotlib 3.11 and later, both layouts must yield the same two glyphs
+that the label draws separately, in the same order. Ligatures, decomposed
+letters and contextual substitutions can break that correspondence. In
+that case the pair takes no kern. Earlier versions skip pairs missing a
+character in the selected font. Right-to-left characters take no kern on
+any version because curved labels draw them in logical order.
 
 ## Crowding
 
@@ -1009,7 +1039,10 @@ Each bullet states an invariant that tests pin and names one or two of them in
 ## Ecosystem constraints
 
 curved-text is listed in matplotlib's third-party package registry
-(mpl-third-party). The implementation therefore uses public matplotlib API
-only, verifies the declared matplotlib floor in CI, and adds a non-blocking CI
-job against matplotlib pre-releases so upstream breakage surfaces here before
-users meet it.
+(mpl-third-party) and aims to use public matplotlib APIs. The one exception
+is the font search on matplotlib 3.11 and later. There is no public call to
+resolve the ordered fallback chain like `TextToPath`, so `_fallback_paths`
+shares its `FontManager._find_fonts_by_props` lookup. The result is cached
+across glyphs until the font properties, family aliases or font search
+change. CI verifies the declared matplotlib floor and has a non-blocking job
+against matplotlib pre-releases to catch upstream changes.

@@ -94,12 +94,56 @@ jobs:
         # the seaborn one included, instead of skipping it.
         if: matrix.usetex
         run: uv pip install --system -e ".[test,examples]"
+      - name: Prepare gallery base checkout
+        if: matrix.usetex && github.event_name == 'pull_request'
+        continue-on-error: true
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_DIR: ${{ runner.temp }}/gallery-base
+        run: |
+          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          git worktree add --detach "$BASE_DIR" "$BASE_SHA"
       - name: Run tests
         # Where every optional dependency of the gallery is installed, a gallery
         # figure that skips fails the test instead.
         env:
           CURVED_TEXT_GALLERY_COMPLETE: ${{ matrix.usetex && '1' || '' }}
+          CURVED_TEXT_GALLERY_BASE: ${{ matrix.usetex && github.event_name == 'pull_request' && format('{0}/gallery-base', runner.temp) || '' }}
+          CURVED_TEXT_GALLERY_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          CURVED_TEXT_GALLERY_REPORT_DIR: ${{ runner.temp }}/gallery-comparison-${{ github.run_id }}-${{ github.run_attempt }}
         run: pytest -q
+      - name: Summarize gallery image comparison
+        if: always() && matrix.usetex && github.event_name == 'pull_request'
+        continue-on-error: true
+        env:
+          REPORT_DIR: ${{ runner.temp }}/gallery-comparison-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          shopt -s nullglob
+          reports=("$REPORT_DIR"/run-*/report.txt)
+          if [ "${#reports[@]}" -eq 1 ]; then
+            report="${reports[0]}"
+            {
+              echo '## Gallery image comparison (advisory)'
+              echo
+              echo '```text'
+              cat "$report"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            if grep -qE '[1-9][0-9]* flagged for review[.]|Base render unavailable:|artifact error:' "$report"; then
+              echo '::warning::Gallery image comparison flagged differences; see the job summary and gallery-comparison artifact.'
+            fi
+          else
+            echo '::warning::Gallery image comparison report was not produced.'
+          fi
+      - name: Upload gallery comparison evidence
+        if: always() && matrix.usetex && github.event_name == 'pull_request'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: gallery-comparison
+          path: ${{ runner.temp }}/gallery-comparison-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: ignore
+          retention-days: 14
 
   # The matplotlib floor declared in pyproject.toml. Mathtext support relies on
   # get_glyphs_mathtext, Path.code_type, and the parse_math kwarg, and usetex

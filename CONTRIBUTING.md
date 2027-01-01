@@ -76,6 +76,47 @@ fail instead, as the continuous integration (CI) job that installs every
 requirement does. The module skips itself in a source distribution, which
 includes `tests/` but not `examples/`.
 
+For pull requests, the complete-gallery CI job also compares the gallery
+produced by the tested merge commit against the gallery rendered from the
+exact PR base commit. Both use the same installed Python packages, backend,
+fonts and TeX installation. The base is rendered once in a separate process
+from its own source checkout; the candidate images are reused from the
+existing smoke tests. To reproduce a comparison locally, select a clean base
+checkout and run from the candidate checkout with its test and example
+dependencies installed:
+
+```bash
+git worktree add --detach /tmp/curved-text-base BASE_SHA
+pytest -q --gallery-compare=/tmp/curved-text-base tests/test_examples.py
+git worktree remove /tmp/curved-text-base
+```
+
+Replace `BASE_SHA` with the commit you want to compare against.
+
+The pytest terminal summary and CI job summary identify byte-identical files,
+encoding/metadata-only differences, changed pixels or animation playback,
+new, removed or renamed outputs, and unavailable or failed base renders.
+For changed files the report gives dimensions, frame counts, changed RGBA
+pixel counts and fractions across comparable frames, and the maximum channel
+difference (0 to 255). GIF frame counts, durations, and loop counts are compared
+as well. CI retains a `gallery-comparison` artifact with the report, actual
+and base reference files where available, and a grayscale maximum-channel
+difference image for the frame with the most changed pixels where possible
+(black means unchanged). To save the same evidence locally, set
+`CURVED_TEXT_GALLERY_REPORT_DIR` to a directory before running the comparison.
+Each invocation creates its own `run-*` subdirectory, so existing reports
+and images are never overwritten or mixed with the new run.
+
+Image differences, base rendering failures, and comparison errors are
+advisory only. The existing failures for missing required candidate output or
+rendering errors remain blocking. Review flagged differences before accepting
+intentional changes. The comparison never rewrites the committed images.
+It records the base commit and rendering environment, reducing unrelated
+differences from dependency versions. It does not check whether the published
+gallery is up to date, or detect changes due solely to a dependency upgrade
+shared by both renders. Regenerate committed examples explicitly when needed,
+as described below.
+
 The usetex tests need a LaTeX installation and are skipped without one, so a
 run with no LaTeX can pass while testing less. Run `pytest -rs` to list every
 skipped test with its reason, and check that the usetex tests are not among

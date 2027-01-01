@@ -40,9 +40,11 @@ dependencies = [
 
 [project.optional-dependencies]
 # pandas: the tests place labels on pandas dates and Series, as users pass them.
+# Pillow: the gallery comparison decodes PNG and GIF images.
 test = [
     "pytest>=7.0",
     "pandas>=1.3",
+    "Pillow>=9.0",
 ]
 # Extra renderers used only by the integration example (matplotlib is already a
 # core dependency). Lower bounds, like the rest of the project.

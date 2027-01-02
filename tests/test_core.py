@@ -13,7 +13,6 @@ import math
 import os
 import pickle
 import re
-import shutil
 import subprocess
 import uuid
 import warnings
@@ -45,11 +44,7 @@ from curved_text._core import (
     _font_lines, _layout_units, _MathRun, _PlainGlyph, _px_per_unit, _split_runs,
     _tex_source, _tex_to_path, _text_to_path, _valign_datum)
 
-# usetex outline extraction runs latex and reads the DVI, which needs kpsewhich
-# to locate the fonts.
-needs_latex = pytest.mark.skipif(
-    shutil.which("latex") is None or shutil.which("kpsewhich") is None,
-    reason="usetex needs a LaTeX installation")
+needs_latex = pytest.mark.latex
 
 needs_shaping = pytest.mark.skipif(
     not _core._LAYOUT_TAKES_FEATURES, reason="needs matplotlib 3.11")

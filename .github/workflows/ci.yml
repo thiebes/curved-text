@@ -97,6 +97,9 @@ jobs:
         # the seaborn one included, instead of skipping it.
         if: matrix.usetex
         run: uv pip install --system -e ".[test,examples]"
+      - name: Check the usetex toolchain and gallery renderer
+        if: matrix.usetex
+        run: python .github/scripts/check_tex.py --full --gallery
       - name: Prepare gallery base checkout
         if: matrix.usetex && github.event_name == 'pull_request'
         continue-on-error: true
@@ -148,6 +151,45 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+  platforms:
+    name: platform (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    env:
+      MPLBACKEND: Agg
+      CURVED_TEXT_GALLERY_COMPLETE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install stable dependencies and gallery extras
+        run: python -m pip install -e ".[test,examples]"
+      - name: Run non-TeX regressions and gallery
+        run: python -m pytest -q -rs -m "not latex"
+      - name: Set up TinyTeX
+        uses: r-lib/actions/setup-tinytex@1e03434f9fdf4224c0fdecbfa86c12cc9505979a  # v2.14.1
+      - run: tlmgr update --self
+      - run: tlmgr install latex-bin cm amsfonts cm-super type1cm geometry underscore dvipng
+      - name: Check the usetex toolchain and gallery renderer
+        run: python .github/scripts/check_tex.py --gallery
+      # Explicit node IDs make a renamed or removed smoke case a collection error.
+      - name: Exercise mixed labels, escaping, kerning, batching and TeX ticks
+        run: >-
+          python -m pytest -q -rs
+          tests/test_core.py::test_usetex_keyword_matches_rcparam
+          tests/test_core.py::test_usetex_plain_text_is_literal
+          tests/test_core.py::test_usetex_plain_glyphs_are_kerned_as_tex_sets_them
+          tests/test_core.py::test_usetex_plain_run_is_typeset_in_one_latex_pass
+          "tests/test_examples.py::test_gallery_figure_draws[example_16_usetex]"
+
   # The matplotlib floor declared in pyproject.toml. Mathtext support relies on
   # get_glyphs_mathtext, Path.code_type, and the parse_math kwarg, and usetex
   # support on TextToPath.get_glyphs_tex, the TextToPath.FONT_SCALE and
@@ -183,26 +225,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends $TEX_PACKAGES
       - name: Check the usetex toolchain
-        # Render the escaped markup characters the library emits, and a math
-        # run, through TextToPath, so a missing TeX package fails here rather
-        # than only in the usetex tests. The valign tests skip a
-        # preamble font whose files are missing, so check those files here too,
-        # where a missing one fails instead of turning its cases into skips.
-        run: |
-          python - <<'EOF'
-          import subprocess
-          from matplotlib.font_manager import FontProperties
-          from matplotlib.textpath import TextToPath
-          s = r"a\% \textless{}\textgreater{}\textbar{}\textbackslash{}\textasciitilde{} $\sqrt{x}$"
-          verts, _ = TextToPath().get_text_path(FontProperties(), s, ismath="TeX")
-          assert len(verts) > 0
-          files = ["cmtt12.pfb", "lmodern.sty", "lmss17.pfb", "times.sty",
-                   "utmr8a.pfb", "helvet.sty", "uhvr8a.pfb"]
-          for name in files:
-              found = subprocess.run(["kpsewhich", name], capture_output=True,
-                                     text=True).stdout.strip()
-              assert found, f"kpsewhich cannot find {name}"
-          EOF
+        run: python .github/scripts/check_tex.py --full
       - name: Run tests
         run: pytest -q -rs
 

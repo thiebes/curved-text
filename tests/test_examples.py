@@ -54,7 +54,10 @@ def _examples_on_path(monkeypatch):
     monkeypatch.syspath_prepend(str(EXAMPLES))
 
 
-@pytest.mark.parametrize("name", _load_example("generate_all").MODULES)
+@pytest.mark.parametrize("name", [
+    pytest.param(name, marks=pytest.mark.latex) if name == "example_16_usetex" else name
+    for name in _load_example("generate_all").MODULES
+])
 def test_gallery_figure_draws(name, tmp_path, gallery_report):
     # The scripts set rcParams such as the font size, which must not leak into
     # the other tests, and each writes its figure where it is told.

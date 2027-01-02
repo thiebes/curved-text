@@ -1,6 +1,7 @@
 """Shared test setup: force a headless backend before pyplot is imported."""
 import os
 from pathlib import Path
+import shutil
 
 import matplotlib
 import pytest
@@ -9,6 +10,21 @@ from gallery_base import load_example
 from gallery_compare import GalleryReport
 
 matplotlib.use("Agg")
+
+
+def pytest_configure(config):
+    config.addinivalue_line("markers", "latex: needs a working LaTeX installation")
+
+
+def pytest_runtest_setup(item):
+    if item.get_closest_marker("latex") is None:
+        return
+    for tool in ("latex", "kpsewhich"):
+        if shutil.which(tool) is None:
+            message = f"usetex needs {tool}"
+            if os.environ.get("CURVED_TEXT_GALLERY_COMPLETE"):
+                pytest.fail(message)
+            pytest.skip(message)
 
 
 def pytest_addoption(parser):

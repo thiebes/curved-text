@@ -2251,11 +2251,11 @@ class CurvedText(mtext.Text):
 
     **Limits.**
 
-    - Vector output: in PDF, SVG, PostScript, and EPS output, each character is
-      drawn as an outline path, not as text. The label cannot be selected,
-      searched, or edited as text, and each character is a separate shape. In PNG
-      output the label looks as it does on screen.
-    - Axes: Cartesian and polar axes work. On polar axes the angle runs
+    - Vector output: curved labels use outline paths by default in PDF,
+      SVG, PostScript and EPS. You cannot select, search or edit the label
+      as text. On supporting backends, ``rasterized=True`` rasterizes the
+      whole label, including its casing.
+    - Axes: Cartesian and polar axes work. On default polar axes the angle runs
       counterclockwise, so a curve from angle 0 to π runs right to left over
       the top and its label reads upside down unless ``upright`` is set. A 3D axes
       raises ``TypeError``.

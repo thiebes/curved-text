@@ -941,8 +941,9 @@ The label draws its parts itself, so its own properties decide what is drawn.
 A hidden label is not placed, draws nothing, and has an empty extent, as
 matplotlib's own hidden text takes no room. `clip_on`, the clip box, and the
 clip path apply to the glyphs and the casing as they are at each draw, so an
-unclipped label keeps its casing outside the axes. Color, alpha, URL, snap,
-sketch parameters, and path effects reach the glyphs the same way; `set_gid`
+unclipped label keeps its casing outside the axes. URL, snap and sketch
+parameters also reach both. The glyphs take the label's color, alpha and
+path effects, while the casing retains its own color and alpha. `set_gid`
 gives the glyphs `gid-0`, `gid-1`, and so on. A rasterized label rasterizes as
 one piece, because the parts draw inside the label's own `draw`. Picking tests
 the mouse against the box of each placed glyph (`contains`), as matplotlib's

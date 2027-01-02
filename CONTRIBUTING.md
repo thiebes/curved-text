@@ -45,6 +45,9 @@ others.
 - [docs/usetex.md](docs/usetex.md) owns the usetex content for users.
 - [examples/README.md](examples/README.md) is the Gallery.
 - The docstrings in `src/curved_text/_core.py` own the parameter reference.
+- [docs/api.md](docs/api.md) defines the public API contract.
+- [docs/compatibility.md](docs/compatibility.md) explains how the contract and
+  platform support can change.
 - [docs/design.md](docs/design.md) owns the design decisions and their reasons.
 
 ## Running the tests
@@ -270,6 +273,9 @@ in `ci.yml`.
 ## Pull requests
 
 - Branch off `main` and keep each pull request focused on a single change.
+- For changes to the API, rendering or platform support, include a compatibility
+  assessment in the pull request. Follow the
+  [compatibility policy](docs/compatibility.md#reviewing-changes).
 - Add or update tests for any behavior change, and update the docstrings and
   the relevant docs or example when the public API or rendered output changes.
 - Add a short entry to [CHANGELOG.md](CHANGELOG.md) under the `## Unreleased`
@@ -281,6 +287,10 @@ in `ci.yml`.
   change depends on the matplotlib version.
 
 ## Releasing
+
+Before releasing 1.0.0, record the maintainer's explicit approval of the
+[compatibility policy](docs/compatibility.md) in
+[#107](https://github.com/thiebes/curved-text/issues/107) or its pull request.
 
 The maintainer makes releases. Open a release pull request that:
 

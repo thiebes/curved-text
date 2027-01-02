@@ -11,5 +11,6 @@
 Gallery <gallery>
 LaTeX typesetting (usetex) <usetex>
 API reference <api>
+Compatibility and deprecation <compatibility>
 Design notes <design>
 ```

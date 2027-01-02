@@ -55,9 +55,9 @@ Each rule states a constraint and the reason for it.
   the curve as given and the label never overruns an end it did not overrun
   before.
 - **Keep the parts out of the axes.** The axes holds only the label, so it
-  never draws or measures a segment or the casing on its own. Measuring a
-  segment would run LaTeX once per character under usetex, and an unclipped
-  label would stretch a tight bounding box to the segments' unused position at
+  never draws or measures a segment or the casing on its own. Measuring
+  segments independently could trigger unnecessary TeX work and extend an
+  unclipped label's tight bounding box to the segments' unused position at
   the display origin. The container's `get_window_extent` reports the label.
 - **Keep one zorder for the whole label.** The label draws its casing and then
   its glyphs inside its own `draw`, at its own zorder. The parts have none.
@@ -78,10 +78,11 @@ Each rule states a constraint and the reason for it.
   just made (`_draw_at`). A measurement with another renderer, for
   `get_window_extent` or picking, keeps a placement of its own and cannot
   change where the segments draw.
-- **Pass extra keyword arguments to every glyph and math run.** They set the
-  font and the usetex setting each segment builds its outline from. The one
-  exception is `transform`, which each segment replaces with `IdentityTransform()`,
-  because segments draw in display pixels and a data transform would move them.
+- **Keep the container and segments in their own coordinate systems.** Pass
+  the font and usetex settings to each segment at construction. Keep
+  `visible` and `rasterized` on the label. Discard a supplied `transform`
+  before creating the parts. The label reports `axes.transData`, while
+  segments use `IdentityTransform()` to draw in display pixels.
 - **Test with the Agg backend and measure the drawn outline.** Tests force a
   draw and read placement from `seg._placed_path(renderer, place)` with the
   place the label gave the segment, through the helpers `_place_of`, `_path`,

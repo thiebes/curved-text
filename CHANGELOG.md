@@ -28,6 +28,9 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- Correct the LaTeX performance guidance and clarify supported output
+  formats, label updates and the requirements for reproducing the gallery
+  ([#106](https://github.com/thiebes/curved-text/issues/106)).
 - Failed segment construction or callback registration no longer leaves a
   partially constructed artist or registered unit callbacks on the axes.
 

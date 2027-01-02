@@ -6,6 +6,9 @@ The class takes it after `x, y, text`, as `matplotlib.text.Text` does.
 
 ## Public API contract
 
+The [compatibility policy](compatibility.md) explains how this contract can
+change from 1.0.0 onward.
+
 Both constructors accept the same inputs and defaults. They attach one artist
 without changing data limits. The curve follows the axes' current limits, scales,
 units and layout; mutation of the original curve arrays is not a supported way

@@ -529,9 +529,11 @@ the end of the path.
 ## Documentation
 
 Full documentation, including the API reference and the design notes, is at
-[thiebes.github.io/curved-text](https://thiebes.github.io/curved-text/). More
-worked examples are in the
-[example gallery](https://thiebes.github.io/curved-text/gallery.html).
+[thiebes.github.io/curved-text](https://thiebes.github.io/curved-text/).
+See the [example gallery](https://thiebes.github.io/curved-text/gallery.html)
+for worked examples and the
+[compatibility policy](https://thiebes.github.io/curved-text/compatibility.html)
+for supported installations and deprecation notices starting with 1.0.0.
 
 ## Citing curved-text
 

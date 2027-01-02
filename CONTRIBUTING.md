@@ -72,11 +72,11 @@ requirement is missing is skipped: seaborn and pandas, LaTeX with `dvipng`, or
 the `Stocks.csv` sample data, which matplotlib 3.5 does not include. The
 `jacksboro_fault_dem.npz` sample data is skipped the same way. Set the
 environment variable `CURVED_TEXT_GALLERY_COMPLETE` to `1` to make such a skip
-fail instead, as the continuous integration (CI) job that installs every
-requirement does. The module skips itself in a source distribution, which
+fail instead, as the continuous integration (CI) jobs with gallery extras
+do. The module skips itself in a source distribution, which
 includes `tests/` but not `examples/`.
 
-For pull requests, the complete-gallery CI job also compares the gallery
+For pull requests, the complete-gallery Linux job also compares the gallery
 produced by the tested merge commit against the gallery rendered from the
 exact PR base commit. Both use the same installed Python packages, backend,
 fonts and TeX installation. The base is rendered once in a separate process
@@ -134,18 +134,47 @@ Pull requests run these jobs, shown in the checks list under these names:
 | ------- | ------------- | ------------- |
 | `lint` | `ruff check .` and `mypy src`, on Python 3.13 | Yes |
 | `docs / build` | The documentation builds with warnings as errors | Yes |
-| `test (3.9)`, `test (3.11)`, `test (3.13, usetex)` | The suite on three Python versions. The 3.13 entry also installs LaTeX and the `examples` extra, and sets `CURVED_TEXT_GALLERY_COMPLETE` | Yes |
-| `floor` | The suite on Python 3.9 with the lowest supported matplotlib, with LaTeX | Yes |
+| `test (3.9)` through `test (3.12)` | Linux regression tests on each Python version, with optional skips reported | Yes |
+| `test (3.13, usetex)` | Full Linux suite, LaTeX, all 28 gallery outputs and the advisory comparison on pull requests | Yes |
+| `floor` | Python 3.9 with NumPy 1.20.0, Matplotlib 3.5.0 and LaTeX | Yes |
+| `platform (windows-latest)`, `platform (macos-latest)` | Python 3.13, stable Matplotlib, Agg, non-TeX suite, all gallery examples and selected LaTeX tests | Yes |
+| `build` | Build both distributions with the hash-pinned publishing tools | Yes |
+| `distributions (ubuntu-latest)`, `distributions (windows-latest)`, `distributions (macos-latest)` | Separate wheel and source installs on Python 3.13 using the same two artifacts | Yes |
 | `prerelease` | The suite against the newest matplotlib pre-release | No: a failure does not turn the pull request red, so read the job log |
 
-If your change depends on the matplotlib version, run the suite against the
-lowest supported version yourself, even if it passes on a recent one. Use a
-Python 3.9 environment, and pin numpy below 2, because matplotlib 3.5 does not
-support numpy 2:
+Keep the Linux matrix in sync with the Python classifiers in `pyproject.toml`.
+To reproduce the minimum versions, use a fresh Python 3.9 environment with
+the Linux TeX packages above. The pandas pin is a test dependency compatible
+with NumPy 1.20.0.
 
 ```bash
-pip install -e ".[test]" "matplotlib==3.5.*" "numpy<2"
-pytest -q
+python -m pip install -e ".[test]" numpy==1.20.0 matplotlib==3.5.0 pandas==1.4.4
+python .github/scripts/check_tex.py --full
+python -m pytest -q -rs
+```
+
+Older Matplotlib versions can lack shaping, language and legend features
+or sample data. Jobs without the gallery extras can also skip seaborn.
+Inspect the `-rs` summary for unexpected skips. On Windows and macOS, install
+`.[test,examples]` and set `CURVED_TEXT_GALLERY_COMPLETE=1`. Run
+`python -m pytest -q -rs -m "not latex"` for the regression suite and 27
+examples. The `latex` marker distinguishes tests that need real TeX tools
+from tests that simulate them. The platform jobs install TinyTeX, run
+`python .github/scripts/check_tex.py --gallery` and require the six cases
+listed in [ci.yml](.github/workflows/ci.yml), including example 16. A missing
+tool, required font or gallery output fails the job. Only the Linux job
+compares gallery bytes, within a single environment.
+
+To reproduce the distribution checks, start with an empty `dist/` directory
+and a clean Python 3.13 environment. The helper creates two temporary virtual
+environments outside the checkout. Each uses an isolated Python interpreter
+to check the installed package location, metadata, dependencies, and a mixed
+text and math label in PNG, SVG, PDF, PS and EPS.
+
+```bash
+python -m pip install --require-hashes -r .github/requirements/publish.txt
+python -m build --no-isolation
+python .github/scripts/check_distributions.py
 ```
 
 ## Linting and type checking

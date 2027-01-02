@@ -5,6 +5,12 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## Unreleased
 
+### Added
+
+- CI now checks rendering and both wheel and source installations on Linux,
+  Windows and macOS. It also tests NumPy 1.20.0 and Matplotlib 3.5.0 together
+  on Python 3.9 ([#105](https://github.com/thiebes/curved-text/issues/105)).
+
 ### Changed
 
 - Stabilize the public API before 1.0.0 ([#104](https://github.com/thiebes/curved-text/issues/104)).

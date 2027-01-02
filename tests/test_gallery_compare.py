@@ -171,14 +171,15 @@ def test_report_sessions_do_not_reuse_artifacts(tmp_path):
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="git unavailable")
 def test_base_source_inventory_and_comparison(tmp_path):
-    checkout = tmp_path / "base"
+    checkout = tmp_path / "base Δ"
     package = checkout / "src" / "curved_text"
     package.mkdir(parents=True)
-    (package / "__init__.py").write_text("COLOR = 'red'\n")
+    (package / "__init__.py").write_bytes(b"COLOR = 'red'\r\n")
     examples = checkout / "examples"
     examples.mkdir()
     names = ["same", "changed", "removed", "broken", "renamed"]
-    (examples / "generate_all.py").write_text(f"MODULES = {names!r}\n")
+    (examples / "generate_all.py").write_text(f"MODULES = {names!r}\n",
+                                              encoding="utf-8")
     for name in names:
         if name == "broken":
             script = "def make(output):\n    raise RuntimeError('base failure')\n"
@@ -188,11 +189,12 @@ def test_base_source_inventory_and_comparison(tmp_path):
                 "from PIL import Image\n"
                 "from curved_text import COLOR\n"
                 "def make(output):\n"
+                "    print('rendering Δ')\n"
                 f"    path = Path(output) / '{name}.png'\n"
                 "    Image.new('RGB', (2, 2), COLOR).save(path)\n"
                 "    return str(path)\n"
             )
-        (examples / f"{name}.py").write_text(script)
+        (examples / f"{name}.py").write_text(script, encoding="utf-8")
     subprocess.run(["git", "init", "-q", str(checkout)], check=True)
     subprocess.run(["git", "-C", str(checkout), "add", "."], check=True)
     subprocess.run(

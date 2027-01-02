@@ -13,10 +13,10 @@ import math
 import os
 import pickle
 import re
-import shutil
 import subprocess
 import uuid
 import warnings
+from pathlib import Path as FilePath
 
 import matplotlib as mpl
 import matplotlib.cbook as cbook
@@ -34,21 +34,18 @@ from matplotlib.backend_bases import MouseEvent
 from matplotlib.backends.backend_agg import RendererAgg
 from matplotlib.backends.backend_pdf import FigureCanvasPdf, PdfFile, RendererPdf
 from matplotlib.backends.backend_ps import RendererPS
+from matplotlib.backends.backend_svg import RendererSVG
 from matplotlib.path import Path
 from matplotlib.testing import jpl_units
 from matplotlib.texmanager import TexManager
-from matplotlib.transforms import Bbox
+from matplotlib.transforms import Affine2D, Bbox
 
 from curved_text import CurvedText, _core, curved_text
 from curved_text._core import (
     _font_lines, _layout_units, _MathRun, _PlainGlyph, _px_per_unit, _split_runs,
     _tex_source, _tex_to_path, _text_to_path, _valign_datum)
 
-# usetex outline extraction runs latex and reads the DVI, which needs kpsewhich
-# to locate the fonts.
-needs_latex = pytest.mark.skipif(
-    shutil.which("latex") is None or shutil.which("kpsewhich") is None,
-    reason="usetex needs a LaTeX installation")
+needs_latex = pytest.mark.latex
 
 needs_shaping = pytest.mark.skipif(
     not _core._LAYOUT_TAKES_FEATURES, reason="needs matplotlib 3.11")
@@ -1354,7 +1351,8 @@ def decomposing_family(monkeypatch, tmp_path):
     from fontTools.ttLib import TTFont
 
     path = tmp_path / "decomposing.ttf"
-    with TTFont(font_manager.findfont("DejaVu Sans")) as font:
+    source = FilePath(mpl.get_data_path()) / "fonts" / "ttf" / "DejaVuSans.ttf"
+    with TTFont(source) as font:
         for table in font["cmap"].tables:
             for char in "ΎÀŴ":
                 table.cmap.pop(ord(char), None)
@@ -2363,6 +2361,104 @@ def test_label_extent_scales_with_dpi():
     np.testing.assert_allclose(scaled.get_points(), placed.get_points(),
                                atol=0.02 * placed.width)
     plt.close(fig)
+
+
+_EXPORTS = {
+    "png": (RendererAgg, b"\x89PNG"),
+    "svg": (RendererSVG, b"<?xml"),
+    "pdf": (RendererPdf, b"%PDF-"),
+    "ps": (RendererPS, b"%!PS-Adobe"),
+    "eps": (RendererPS, b"%!PS-Adobe"),
+}
+
+
+def _check_label_export(tmp_path, fmt, monkeypatch):
+    # Record only the red label paths at the backend, excluding the page fill.
+    # Apply the transform before measuring and forward the original draw call.
+    backend, signature = _EXPORTS[fmt]
+    draw_path = backend.draw_path
+    bounds = []
+
+    def record(renderer, gc, path, transform, rgbFace=None):
+        if rgbFace is not None and tuple(rgbFace[:3]) == (1, 0, 0):
+            bounds.append(path.get_extents(transform))
+        return draw_path(renderer, gc, path, transform, rgbFace)
+
+    monkeypatch.setattr(backend, "draw_path", record)
+    # At 72 dpi the raster and vector coordinate systems share the same scale.
+    # Glyph advances may differ. The anchor must stay at the curve midpoint.
+    fig, ax = plt.subplots(figsize=(4, 2), dpi=72)
+    ax.set(xlim=(0, 1), ylim=(0, 1))
+    ax.set_axis_off()
+    label = curved_text(ax, [0, 1], [.5, .5], "A$B$C", pos=.5, anchor="center",
+                        fontsize=18, fontfamily="DejaVu Sans", color="red",
+                        gid="mixed")
+    target = tmp_path / f"mixed label é.{fmt}"
+    try:
+        # Keep the exported paths in the figure's coordinate system even if
+        # the user's matplotlibrc requests a different DPI or tight cropping.
+        with mpl.rc_context({"savefig.dpi": "figure", "savefig.bbox": None}):
+            # A transparent page contributes no background fill to PS or EPS.
+            fig.savefig(target, facecolor="none",
+                        metadata={"Creator": "curved-text export"})
+        data = target.read_bytes()
+        assert data.startswith(signature)
+        assert b"curved-text export" in data
+        assert len(bounds) == 3, "expected three glyph paths"
+        a, b, c = label._placement.segments
+        assert a.s_left < b.s_left < c.s_left
+        assert all(p.width_px > 0 for p in (a, b, c))
+        centre = (a.s_left + c.s_left + c.width_px) / 2
+        assert centre == pytest.approx(ax.bbox.width / 2)
+        y = ax.transData.transform((.5, .5))[1]
+        for box, place in zip(bounds, (a, b, c)):
+            # Each capital must cover its own advance midpoint on the guide.
+            x = ax.bbox.x0 + place.s_left + place.width_px / 2
+            assert box.contains(x, y), "glyph missed its guide position"
+            assert ax.bbox.contains(box.x0, box.y0)
+            assert ax.bbox.contains(box.x1, box.y1)
+
+        if fmt == "png":
+            # Flip image rows to display coordinates and check each glyph's ink.
+            image = plt.imread(target)[::-1]
+            red = (image[:, :, 0] > .8) & (image[:, :, 1] < .3) & (image[:, :, 3] > .5)
+            for box in bounds:
+                assert red[math.ceil(box.y0):int(box.y1),
+                           math.ceil(box.x0):int(box.x1)].any()
+        elif fmt == "svg":
+            for i in range(3):
+                assert f'id="mixed-{i}"'.encode() in data
+        elif fmt in ("ps", "eps"):
+            assert (b"EPSF" in data.splitlines()[0]) == (fmt == "eps")
+            assert b"%%BoundingBox:" in data
+            assert data.splitlines().count(b"fill") >= 3
+    finally:
+        plt.close(fig)
+
+
+@pytest.mark.parametrize("fmt", _EXPORTS)
+def test_export_preserves_label_placement_and_creator(tmp_path, fmt, monkeypatch):
+    _check_label_export(tmp_path, fmt, monkeypatch)
+
+
+@pytest.mark.parametrize("fmt", _EXPORTS)
+def test_export_detects_missing_math_glyph(tmp_path, fmt, monkeypatch):
+    monkeypatch.setattr(_MathRun, "_draw_at", lambda *args: None)
+    with pytest.raises(AssertionError, match="expected three glyph paths"):
+        _check_label_export(tmp_path, fmt, monkeypatch)
+
+
+@pytest.mark.parametrize("fmt", _EXPORTS)
+def test_export_detects_off_page_label(tmp_path, fmt, monkeypatch):
+    original = _core._OutlineSegment._placed_path
+
+    def off_page(self, renderer, place):
+        path = original(self, renderer, place)
+        return path.transformed(Affine2D().translate(1000, 1000))
+
+    monkeypatch.setattr(_core._OutlineSegment, "_placed_path", off_page)
+    with pytest.raises(AssertionError, match="glyph missed its guide position"):
+        _check_label_export(tmp_path, fmt, monkeypatch)
 
 
 def test_label_extent_without_a_renderer_matches_the_figure_dpi(tmp_path):

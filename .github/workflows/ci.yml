@@ -59,12 +59,15 @@ jobs:
       matrix:
         # The newest Python resolves the newest stable matplotlib, the one most
         # users run, so that entry also runs the usetex tests. Keep the usetex
-        # flag on the newest entry when the versions change. Python 3.9 has no
-        # build for the Ubuntu release after 24.04, so its entry stays on 24.04.
+        # flag on the newest entry when the versions change. Match the Python
+        # classifiers and use 24.04 for the older setup-python builds.
         include:
           - python-version: "3.9"
             runner: ubuntu-24.04
+          - python-version: "3.10"
+            runner: ubuntu-24.04
           - python-version: "3.11"
+          - python-version: "3.12"
           - python-version: "3.13"
             usetex: true
     steps:
@@ -94,6 +97,9 @@ jobs:
         # the seaborn one included, instead of skipping it.
         if: matrix.usetex
         run: uv pip install --system -e ".[test,examples]"
+      - name: Check the usetex toolchain and gallery renderer
+        if: matrix.usetex
+        run: python .github/scripts/check_tex.py --full --gallery
       - name: Prepare gallery base checkout
         if: matrix.usetex && github.event_name == 'pull_request'
         continue-on-error: true
@@ -111,7 +117,7 @@ jobs:
           CURVED_TEXT_GALLERY_BASE: ${{ matrix.usetex && github.event_name == 'pull_request' && format('{0}/gallery-base', runner.temp) || '' }}
           CURVED_TEXT_GALLERY_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           CURVED_TEXT_GALLERY_REPORT_DIR: ${{ runner.temp }}/gallery-comparison-${{ github.run_id }}-${{ github.run_attempt }}
-        run: pytest -q
+        run: pytest -q -rs
       - name: Summarize gallery image comparison
         if: always() && matrix.usetex && github.event_name == 'pull_request'
         continue-on-error: true
@@ -145,6 +151,92 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+  # Build once with the publishing toolchain, without publishing credentials.
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Build wheel and sdist as in publish.yml
+        run: |
+          python -m pip install --require-hashes -r .github/requirements/publish.txt
+          python -m build --no-isolation
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: distributions-${{ github.run_attempt }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  distributions:
+    name: distributions (${{ matrix.os }})
+    needs: build
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact }}
+          merge-multiple: true
+          path: dist/
+      - name: Verify isolated installs of the wheel and sdist
+        run: python .github/scripts/check_distributions.py
+
+  platforms:
+    name: platform (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    env:
+      MPLBACKEND: Agg
+      CURVED_TEXT_GALLERY_COMPLETE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install stable dependencies and gallery extras
+        run: python -m pip install -e ".[test,examples]"
+      - name: Run non-TeX regressions and gallery
+        run: python -m pytest -q -rs -m "not latex"
+      - name: Set up TinyTeX
+        uses: r-lib/actions/setup-tinytex@1e03434f9fdf4224c0fdecbfa86c12cc9505979a  # v2.14.1
+      - run: tlmgr update --self
+      - run: tlmgr install latex-bin cm amsfonts cm-super type1cm geometry underscore dvipng
+      - name: Check the usetex toolchain and gallery renderer
+        run: python .github/scripts/check_tex.py --gallery
+      # Explicit node IDs make a renamed or removed smoke case a collection error.
+      - name: Exercise mixed labels, escaping, kerning, batching and TeX ticks
+        run: >-
+          python -m pytest -q -rs
+          tests/test_core.py::test_usetex_keyword_matches_rcparam
+          tests/test_core.py::test_usetex_plain_text_is_literal
+          tests/test_core.py::test_usetex_plain_glyphs_are_kerned_as_tex_sets_them
+          tests/test_core.py::test_usetex_plain_run_is_typeset_in_one_latex_pass
+          "tests/test_examples.py::test_gallery_figure_draws[example_16_usetex]"
+
   # The matplotlib floor declared in pyproject.toml. Mathtext support relies on
   # get_glyphs_mathtext, Path.code_type, and the parse_math kwarg, and usetex
   # support on TextToPath.get_glyphs_tex, the TextToPath.FONT_SCALE and
@@ -166,12 +258,11 @@ jobs:
           version: ${{ env.UV_VERSION }}
           enable-cache: true
           cache-dependency-glob: "pyproject.toml"
-      - name: Install with floor matplotlib
-        # matplotlib 3.5 predates numpy 2.0 and is ABI-incompatible with it, so
-        # the only valid environment for the floor pins numpy below 2. A user on
-        # matplotlib 3.5 is on numpy 1.x for the same reason; curved-text itself
-        # works with either numpy major version.
-        run: uv pip install --system -e ".[test]" "matplotlib==3.5.*" "numpy<2"
+      - name: Install the exact runtime minimums
+        # Use a pandas wheel compatible with NumPy 1.20 on Python 3.9.
+        run: |
+          uv pip install --system -e ".[test]" numpy==1.20.0 matplotlib==3.5.0 pandas==1.4.4
+          python -c "import numpy, matplotlib; print(numpy.__version__, matplotlib.__version__)"
       - name: Install LaTeX
         # The usetex tests skip without latex and kpsewhich, so install TeX
         # here, where it proves the usetex path against the oldest matplotlib,
@@ -181,28 +272,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends $TEX_PACKAGES
       - name: Check the usetex toolchain
-        # Render the escaped markup characters the library emits, and a math
-        # run, through TextToPath, so a missing TeX package fails here rather
-        # than only in the usetex tests. The valign tests skip a
-        # preamble font whose files are missing, so check those files here too,
-        # where a missing one fails instead of turning its cases into skips.
-        run: |
-          python - <<'EOF'
-          import subprocess
-          from matplotlib.font_manager import FontProperties
-          from matplotlib.textpath import TextToPath
-          s = r"a\% \textless{}\textgreater{}\textbar{}\textbackslash{}\textasciitilde{} $\sqrt{x}$"
-          verts, _ = TextToPath().get_text_path(FontProperties(), s, ismath="TeX")
-          assert len(verts) > 0
-          files = ["cmtt12.pfb", "lmodern.sty", "lmss17.pfb", "times.sty",
-                   "utmr8a.pfb", "helvet.sty", "uhvr8a.pfb"]
-          for name in files:
-              found = subprocess.run(["kpsewhich", name], capture_output=True,
-                                     text=True).stdout.strip()
-              assert found, f"kpsewhich cannot find {name}"
-          EOF
+        run: python .github/scripts/check_tex.py --full
       - name: Run tests
-        run: pytest -q
+        run: pytest -q -rs
 
   # Non-blocking early warning. curved-text is listed in matplotlib's
   # third-party registry, so surface upstream breakage from a matplotlib

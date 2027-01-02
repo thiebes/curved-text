@@ -168,11 +168,13 @@ class GalleryReport:
                     f"expected base {expected_sha}, got {self.base_commit}"
                 )
             # No inherited PYTHONPATH pointing at the editable candidate.
-            env = dict(os.environ, PYTHONPATH=str(checkout / "src"))
+            env = dict(os.environ, PYTHONPATH=str(checkout / "src"),
+                       PYTHONIOENCODING="utf-8")
             process = subprocess.run(
                 [sys.executable, str(Path(__file__).with_name("gallery_base.py")),
                  str(checkout), str(output)],
-                cwd=checkout, env=env, capture_output=True, text=True, timeout=180,
+                cwd=checkout, env=env, capture_output=True, encoding="utf-8",
+                errors="replace", timeout=180,
             )
             if process.returncode:
                 raise RuntimeError(

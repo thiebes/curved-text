@@ -1,8 +1,10 @@
 # API reference
 
-`curved_text` and `CurvedText` take the same arguments and make the same
-artist. The function takes the axes first, as matplotlib's helper functions do.
-The class takes it after `x, y, text`, as `matplotlib.text.Text` does.
+This reference describes the 1.0.0 API. For changes since 0.9.x, see
+[Migration from 0.9.x](#migration-from-09x).
+
+`curved_text(ax, x, y, text)` and `CurvedText(x, y, text, ax)` create the
+same artist. The function takes the axes first and the class takes it fourth.
 
 ## Public API contract
 
@@ -59,15 +61,19 @@ instead index the original string, so the `A` is at index 2.
 
 ### Migration from 0.9.x
 
-Previously, some inherited Text setters changed only the container, leaving the
+In 0.9.3, `get_text()` on a new label returned a single space. In 1.0.0 it
+returns the original string, including math delimiters and escapes.
+The constructor now rejects `position` with `ValueError`. Use `pos` and
+`anchor` for placement and supply a finite `offset`.
+
+In 0.9.x, some inherited Text setters changed only the container, leaving the
 segments and their metrics unchanged. These setters now raise `ValueError`,
 including aliases (`size`, `font`, `family`, etc.). A `set` or `update` call that
 contains a fixed property is rejected before applying any other property.
 `update_from()` raises `ValueError`. To copy selected properties, use
 `label.set(color=other.get_color(), alpha=other.get_alpha())`.
 To change the text, font, curve or placement, remove the existing label and
-construct a replacement. Use `pos` and `anchor` instead of `position`, and
-supply a finite `offset`. Use `get_text()` to retrieve the exact label string.
+construct a replacement.
 
 ## Constructor reference
 

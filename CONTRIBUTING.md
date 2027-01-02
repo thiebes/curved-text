@@ -319,6 +319,9 @@ in `ci.yml`.
 For 1.0.0, follow the [release checklist](https://github.com/thiebes/curved-text/issues/108).
 The maintainer [approved the compatibility policy](https://github.com/thiebes/curved-text/pull/112#issuecomment-8297319345)
 in #112. Obtain separate maintainer approval to cut the release.
+In the 1.0.0 release pull request, remove the temporary development notice
+from the README, describe the clone as an option for development, and
+restore the version-based site title in `docs/conf.py`.
 
 The maintainer makes releases. Open a release pull request that:
 

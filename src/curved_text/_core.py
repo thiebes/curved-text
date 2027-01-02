@@ -1985,8 +1985,8 @@ class CurvedText(mtext.Text):
     ``$...$`` run as one math run. The label follows the curve through figure
     layout, resizing, and interactive panning and zooming, because its layout is
     computed again on every draw. Use :func:`curved_text` to add a label in one
-    call. This class takes the axes after ``x, y, text``, as
-    :class:`matplotlib.text.Text` does, where :func:`curved_text` takes it first.
+    call. The class takes the axes fourth, ``CurvedText(x, y, text, ax)``.
+    The function takes it first, ``curved_text(ax, x, y, text)``.
 
     Parameters
     ----------
@@ -3292,11 +3292,10 @@ def curved_text(ax: Axes, x: ArrayLike | Sequence[Any],
                 **kwargs: Any) -> CurvedText:
     """Draw ``text`` along the curve ``(x, y)`` on ``ax`` and return the artist.
 
-    A short form of :class:`CurvedText`, with the same arguments and the same
-    result. The axes is the first argument here, as in matplotlib's other
-    axes-first helper functions. :class:`CurvedText` takes it after
-    ``x, y, text``, as :class:`matplotlib.text.Text` does. Passing the axes last
-    to this function raises ``AttributeError``.
+    This function takes the axes first, ``curved_text(ax, x, y, text)``.
+    The equivalent class call is ``CurvedText(x, y, text, ax)``. Calling
+    the function as ``curved_text(x, y, text, ax)`` raises ``TypeError``
+    because the fourth argument must be a string.
 
     Parameters
     ----------

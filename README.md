@@ -17,6 +17,13 @@ the curve through layout changes, resizing, and interactive panning or zooming.
 
 ## Install
 
+**This guide describes the upcoming 1.0.0 API.** The current PyPI release
+handles label text and updates differently. See the
+[0.9.3 README](https://github.com/thiebes/curved-text/blob/v0.9.3/README.md) and
+[migration guide](https://thiebes.github.io/curved-text/api.html#migration-from-09x).
+
+To install the latest release from PyPI, run
+
 ```bash
 python -m pip install curved-text
 ```
@@ -27,15 +34,19 @@ The [compatibility policy](https://thiebes.github.io/curved-text/compatibility.h
 lists the combinations tested in CI. Ordinary labels and mathtext work
 without a TeX installation.
 
-To work from a clone, install it in editable mode:
+To use the API documented here, install the development version from
+`main` in a fresh virtual environment. From an existing clone of `main`,
+run just the last command.
 
 ```bash
+git clone --branch main https://github.com/thiebes/curved-text.git
+cd curved-text
 python -m pip install -e .
 ```
 
-For the seaborn and pandas example, run
-`python -m pip install "curved-text[examples]"` or, from a clone,
-`python -m pip install -e ".[examples]"`. See
+For the seaborn and pandas example, install the extras with
+`python -m pip install -e ".[examples]"` from the clone or
+`python -m pip install "curved-text[examples]"` for the PyPI release. See
 [Running the scripts](https://thiebes.github.io/curved-text/gallery.html#running-the-scripts)
 for the sample data and LaTeX requirements.
 
@@ -188,10 +199,10 @@ from curved_text import CurvedText
 CurvedText(x, y, "along the curve", ax, pos=0.2, anchor="start", offset=4.0)
 ```
 
-The `CurvedText` class takes the axes after `x, y, text`, matching
-`matplotlib.text.Text`. The `curved_text` function takes it first, matching
-matplotlib's axes-first helper functions. Passing the axes last to `curved_text`
-raises `AttributeError`.
+The function takes the axes first, `curved_text(ax, x, y, text)`. The
+class takes it fourth, `CurvedText(x, y, text, ax)`. Calling the function
+as `curved_text(x, y, text, ax)` raises `TypeError` because the fourth
+argument must be a string.
 
 Extra keyword arguments are `Text` properties, such as `color`, `alpha`,
 `fontsize`, `fontfamily`, and `path_effects`. The font ones apply to every glyph
@@ -426,13 +437,15 @@ shows the word on an arc for each value.
 
 ### Works with seaborn, pandas, and other matplotlib-backed libraries
 
-Pass the Matplotlib axes that holds the line. Seaborn's axes-level
-functions return an `Axes`, and its figure-level functions expose a grid
-of axes through `.axes`. The pandas
-`DataFrame.plot` method returns an `Axes` by default. For a grid of subplots,
-select the individual axes that contains the curve. Here each series has
-one observation per date, in date order, so the label follows the same
-points as the line.
+Pass the Matplotlib `Axes` that contains the line. Seaborn's
+`sns.lineplot()` returns it directly, and the pandas method
+`DataFrame.plot()` does so by default. If `grid` is the `FacetGrid` returned
+by `sns.relplot()`, select the relevant subplot from `grid.axes`. If
+`grid` is the `JointGrid` returned by `sns.jointplot()`, use
+`grid.ax_joint` for the central plot.
+
+Here each series has one observation per date, in date order, so the
+label follows the same points as the line.
 
 ```python
 import pandas as pd

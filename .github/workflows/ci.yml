@@ -59,12 +59,15 @@ jobs:
       matrix:
         # The newest Python resolves the newest stable matplotlib, the one most
         # users run, so that entry also runs the usetex tests. Keep the usetex
-        # flag on the newest entry when the versions change. Python 3.9 has no
-        # build for the Ubuntu release after 24.04, so its entry stays on 24.04.
+        # flag on the newest entry when the versions change. Match the Python
+        # classifiers and use 24.04 for the older setup-python builds.
         include:
           - python-version: "3.9"
             runner: ubuntu-24.04
+          - python-version: "3.10"
+            runner: ubuntu-24.04
           - python-version: "3.11"
+          - python-version: "3.12"
           - python-version: "3.13"
             usetex: true
     steps:
@@ -111,7 +114,7 @@ jobs:
           CURVED_TEXT_GALLERY_BASE: ${{ matrix.usetex && github.event_name == 'pull_request' && format('{0}/gallery-base', runner.temp) || '' }}
           CURVED_TEXT_GALLERY_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           CURVED_TEXT_GALLERY_REPORT_DIR: ${{ runner.temp }}/gallery-comparison-${{ github.run_id }}-${{ github.run_attempt }}
-        run: pytest -q
+        run: pytest -q -rs
       - name: Summarize gallery image comparison
         if: always() && matrix.usetex && github.event_name == 'pull_request'
         continue-on-error: true
@@ -166,12 +169,11 @@ jobs:
           version: ${{ env.UV_VERSION }}
           enable-cache: true
           cache-dependency-glob: "pyproject.toml"
-      - name: Install with floor matplotlib
-        # matplotlib 3.5 predates numpy 2.0 and is ABI-incompatible with it, so
-        # the only valid environment for the floor pins numpy below 2. A user on
-        # matplotlib 3.5 is on numpy 1.x for the same reason; curved-text itself
-        # works with either numpy major version.
-        run: uv pip install --system -e ".[test]" "matplotlib==3.5.*" "numpy<2"
+      - name: Install the exact runtime minimums
+        # Use a pandas wheel compatible with NumPy 1.20 on Python 3.9.
+        run: |
+          uv pip install --system -e ".[test]" numpy==1.20.0 matplotlib==3.5.0 pandas==1.4.4
+          python -c "import numpy, matplotlib; print(numpy.__version__, matplotlib.__version__)"
       - name: Install LaTeX
         # The usetex tests skip without latex and kpsewhich, so install TeX
         # here, where it proves the usetex path against the oldest matplotlib,
@@ -202,7 +204,7 @@ jobs:
               assert found, f"kpsewhich cannot find {name}"
           EOF
       - name: Run tests
-        run: pytest -q
+        run: pytest -q -rs
 
   # Non-blocking early warning. curved-text is listed in matplotlib's
   # third-party registry, so surface upstream breakage from a matplotlib

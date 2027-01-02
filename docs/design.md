@@ -217,8 +217,15 @@ All code lives in `src/curved_text/_core.py`.
   segments and returns a `_Placement`, and its `draw` draws the casing and then
   each segment at its place. The list is named `_segments`, since elements are
   characters and runs alike.
-  A `language` range counts characters across these runs, including math
-  delimiters and counting an escaped dollar sign in plain text once. Each
+  The container holds the original string, while the segments hold the
+  parsed text and their own fonts. Changing the container's text or font
+  alone would leave the segments and their measurements stale. The label
+  therefore rejects those setters after construction and checks bulk updates
+  before applying them. The [public API contract](api.md#public-api-contract)
+  lists the supported changes.
+- When math parsing is on, a `language` range counts characters across
+  runs, including math delimiters and counting an escaped dollar sign in
+  plain text once. With parsing off, it indexes the original string. Each
   plain glyph takes the last language assigned at its position. A pair that
   spans a boundary passes both languages at their positions in the pair, so
   matplotlib decides where a language change breaks kerning.

@@ -34,6 +34,22 @@ properties or family lists, so editing the returned object does not mutate the
 label. Global matplotlib settings that affect font resolution or TeX still
 apply as documented by matplotlib.
 
+For example, to recolor a label and then change its text, reuse the curve
+and placement when you construct the replacement.
+
+```python
+from matplotlib import pyplot as plt
+from curved_text import curved_text
+
+fig, ax = plt.subplots()
+x, y = [0, 1, 2], [0, 1, 1.5]
+ax.plot(x, y)
+label = curved_text(ax, x, y, "estimate", offset=8, box=True)
+label.set_color("navy")  # The casing stays white.
+label.remove()
+label = curved_text(ax, x, y, "revised estimate", offset=8, box=True, color="navy")
+```
+
 With matplotlib 3.11 and later, `language` ranges use zero-based, half-open
 indices. When `parse_math=True`, the indices count math delimiters but count
 an escaped dollar sign (`\$`) in a plain run as a single character. For example,
@@ -47,7 +63,8 @@ Previously, some inherited Text setters changed only the container, leaving the
 segments and their metrics unchanged. These setters now raise `ValueError`,
 including aliases (`size`, `font`, `family`, etc.). A `set` or `update` call that
 contains a fixed property is rejected before applying any other property.
-`update_from()` raises `ValueError`; use explicit mutable properties instead.
+`update_from()` raises `ValueError`. To copy selected properties, use
+`label.set(color=other.get_color(), alpha=other.get_alpha())`.
 To change the text, font, curve or placement, remove the existing label and
 construct a replacement. Use `pos` and `anchor` instead of `position`, and
 supply a finite `offset`. Use `get_text()` to retrieve the exact label string.

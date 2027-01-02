@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import uuid
 import warnings
+from pathlib import Path as FilePath
 
 import matplotlib as mpl
 import matplotlib.cbook as cbook
@@ -1354,7 +1355,8 @@ def decomposing_family(monkeypatch, tmp_path):
     from fontTools.ttLib import TTFont
 
     path = tmp_path / "decomposing.ttf"
-    with TTFont(font_manager.findfont("DejaVu Sans")) as font:
+    source = FilePath(mpl.get_data_path()) / "fonts" / "ttf" / "DejaVuSans.ttf"
+    with TTFont(source) as font:
         for table in font["cmap"].tables:
             for char in "ΎÀŴ":
                 table.cmap.pop(ord(char), None)
@@ -2363,6 +2365,37 @@ def test_label_extent_scales_with_dpi():
     np.testing.assert_allclose(scaled.get_points(), placed.get_points(),
                                atol=0.02 * placed.width)
     plt.close(fig)
+
+
+@pytest.mark.parametrize("fmt, signature", [
+    ("png", b"\x89PNG"), ("svg", b"<?xml"), ("pdf", b"%PDF-"),
+    ("ps", b"%!PS-Adobe"), ("eps", b"%!PS-Adobe"),
+])
+def test_export_preserves_label_placement_and_creator(tmp_path, fmt, signature):
+    # At 72 dpi the raster and vector coordinate systems share the same scale.
+    # Glyph advances may differ. The anchor must stay at the curve midpoint.
+    fig, ax = plt.subplots(figsize=(4, 2), dpi=72)
+    ax.set(xlim=(0, 1), ylim=(0, 1))
+    ax.set_axis_off()
+    label = curved_text(ax, [0, 1], [.5, .5], "A$B$C", pos=.5, anchor="center",
+                        fontsize=18, fontfamily="DejaVu Sans")
+    target = tmp_path / f"mixed label é.{fmt}"
+    try:
+        fig.savefig(target, metadata={"Creator": "curved-text export"})
+        data = target.read_bytes()
+        assert data.startswith(signature)
+        assert b"curved-text export" in data
+        if fmt in ("ps", "eps"):
+            assert (b"EPSF" in data.splitlines()[0]) == (fmt == "eps")
+            assert b"%%BoundingBox:" in data
+            assert data.splitlines().count(b"fill") >= 3
+        a, b, c = label._placement.segments
+        assert a.s_left < b.s_left < c.s_left
+        assert all(p.width_px > 0 for p in (a, b, c))
+        centre = (a.s_left + c.s_left + c.width_px) / 2
+        assert centre == pytest.approx(ax.bbox.width / 2)
+    finally:
+        plt.close(fig)
 
 
 def test_label_extent_without_a_renderer_matches_the_figure_dpi(tmp_path):

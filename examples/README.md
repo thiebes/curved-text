@@ -1,11 +1,15 @@
 # Gallery
 
 This page shows what [`curved-text`](https://github.com/thiebes/curved-text#readme)
-does, one figure per feature. Each figure comes from a self-contained script in
+does, one figure per feature. Each figure comes from a script in
 the repository's
 [`examples/`](https://github.com/thiebes/curved-text/tree/main/examples)
 directory, and the link under each figure points to that script. To run the
 scripts, see [Running the scripts](#running-the-scripts).
+
+The short calls below show the placement and styling options. They assume
+the imports, axes and data from the linked script. In a panel comparison,
+use the value printed under the panel for the corresponding variable.
 
 ## The case for the tool
 
@@ -86,9 +90,8 @@ exponent, not the body.
 Under LaTeX typesetting (usetex), LaTeX sets the curved labels in the same
 typeface as the tick labels and axis labels. The figure is the direct-labeling
 figure drawn this way, with the `text.usetex` rcParam (a matplotlib runtime
-setting) set to true and the serif font family. The script needs `latex` (a
-typesetting system) and `dvipng`, as any matplotlib usetex figure does, and it
-skips the figure without them. The page
+setting) set to true and the serif font family. This script checks for both
+`latex` and `dvipng` and skips the figure if either is missing. The page
 [LaTeX typesetting (usetex)](https://thiebes.github.io/curved-text/usetex.html)
 explains plain text, Greek letters, the preamble, and caching.
 
@@ -136,8 +139,8 @@ curved_text(ax, x, y, "anchored", pos=0.5, anchor=anchor, offset=7.0)
 `offset` shifts the label at a right angle to the curve, in points (1/72
 inch). A positive value moves the label to the left of the direction of
 travel, which is above a curve that runs from left to right. The default is
-0.0. The ring marks the anchor point on the curve and stays visible over the
-label at `offset=0`.
+0.0. The ring marks the anchor point on the curve. In the middle panel,
+the ring covers part of the word because the offset is zero.
 
 Every panel makes this call, with the argument its caption names:
 
@@ -174,7 +177,7 @@ curved_text(ax, x, y, "Amplitude", pos=0.5, anchor="center", valign=valign)
 
 A label reads in the order of the points of its curve as they appear on screen.
 The arrowhead at the end of each curve marks that direction. The figure shows
-one sine curve three ways:
+four ways to label the same sine curve.
 
 - (a) The points run from left to right, so the label is upright.
 - (b) The arrays are reversed, so the points run from right to left and the
@@ -301,7 +304,7 @@ the wiggles, so the line does not touch the letters.
 Every panel makes this call, with the argument its caption names:
 
 ```python
-curved_text(ax, dates, prices, "Microsoft", offset=14, fontsize=16,
+curved_text(ax, dates[span], prices[span], "Microsoft", offset=14, fontsize=16,
             smooth=smooth)
 ```
 
@@ -333,15 +336,13 @@ curved_text(ax, x, y, "a stretch", pos=0.5, anchor="center", offset=6.0)
 
 ## Styling and integration
 
-### Keyword arguments reach every character
+### Styling every character
 
-Extra keyword arguments are `Text` properties applied to every glyph.
-Properties that describe one text box have no effect, and `transform` is
-replaced. The [API reference](https://thiebes.github.io/curved-text/api.html)
-lists them all.
-
-In the next figure, one call sets color, size, weight, and font family, and
-every character takes them.
+In this figure, one call sets the color, size, weight and font family of
+every character. To change the color later, use `label.set_color()`. To
+change the font, replace the label. The
+[API reference](https://thiebes.github.io/curved-text/api.html#public-api-contract)
+lists which properties affect the glyphs and which apply to the whole artist.
 
 ![The label 'styled per character' in bold, blue, serif type along a falling curve. It shows that color, size, weight, and font family apply to every character.](https://raw.githubusercontent.com/thiebes/curved-text/main/examples/images/08_styling_passthrough.png)
 
@@ -374,11 +375,15 @@ separately, so the strokes of neighboring glyphs overlap and the lines show
 through small gaps. `box` is a single fill under the whole label, so it covers
 plain text cleanly. For solid coverage under plain text, use `box`.
 
-Every panel makes this call, with the keyword arguments its caption names:
+In (a), use a six-point white stroke. For (b), replace the
+`path_effects` argument with `box=True`.
 
 ```python
+from matplotlib.patheffects import withStroke
+
 curved_text(ax, x, y, "crossing the gridlines", pos=0.5, anchor="center",
-            offset=0.0, ...)
+            offset=0.0, fontsize=18,
+            path_effects=[withStroke(linewidth=6, foreground="white")])
 ```
 
 ![Two panels with the label 'crossing the gridlines' over gray lines. In (a), a white stroke of linewidth 6 on each character leaves small gaps where the lines show through between characters. In (b), one white band under the whole label hides the lines completely.](https://raw.githubusercontent.com/thiebes/curved-text/main/examples/images/12_box_vs_stroke.png)
@@ -397,11 +402,15 @@ and dense figures, and the casing where the lines behind the label are heavy. A
 wide stroke blurs the glyphs together, as the section
 [Box versus a path-effects stroke](#box-versus-a-path-effects-stroke) shows.
 
-Every panel makes this call, with the keyword arguments its caption names:
+For the thin halo in (a), reduce the stroke to two points. For (b), replace
+the `path_effects` argument with `box="white"`.
 
 ```python
+from matplotlib.patheffects import withStroke
+
 curved_text(ax, x, y, "legible over thin lines", pos=0.5, anchor="center",
-            offset=10.0, ...)
+            offset=10.0, fontsize=16, zorder=3,
+            path_effects=[withStroke(linewidth=2, foreground="white")])
 ```
 
 ![Two panels with the label 'legible over thin lines' over a dense field of thin diagonal gray lines. In (a), a thin white halo around each character clears the lines only next to the characters. In (b), a white band clears all lines behind the label.](https://raw.githubusercontent.com/thiebes/curved-text/main/examples/images/19_halo_or_box.png)
@@ -422,14 +431,13 @@ glyph. The reference lines show where the band cuts them.
 
 ### Any matplotlib-backed axes (seaborn, pandas)
 
-`curved_text` needs only a `matplotlib.axes.Axes`, so it works with seaborn,
-`pandas.DataFrame.plot`, and any other library that draws on matplotlib. In
-this figure, pandas reads the `Stocks.csv` sample data that is included with
-matplotlib, and `sns.lineplot` draws two stock market indexes in seaborn's
-`whitegrid` theme. Each line carries a label along the line, in place of seaborn's
-legend. The script renders its figure only if seaborn and pandas are
-installed. Both come with the `examples` extra, and neither is a runtime
-dependency of curved-text.
+Pass the individual Matplotlib axes returned by `sns.lineplot` or
+`pandas.DataFrame.plot`. Here pandas reads the `Stocks.csv` sample data
+and seaborn draws a 12-month rolling mean for each index. Each label follows
+a further smoothed section of its line. The script sets the `whitegrid`
+theme and Matplotlib's bundled DejaVu Sans inside a temporary style context
+so that a system font such as Arial cannot change the spacing. See
+[Running the scripts](#running-the-scripts) for dependencies and sample data.
 
 ![Line chart of two stock market indexes from 1990 to 2022, drawn by seaborn. The label 'NASDAQ Composite' runs along the upper line, which rises steeply after 2016. The label 'S&P 500' runs along the lower line. There is no legend.](https://raw.githubusercontent.com/thiebes/curved-text/main/examples/images/09_seaborn_pandas.png)
 
@@ -464,6 +472,25 @@ right to left on screen and reads upside down, as
 [the direction-of-travel section](#why-a-label-reads-upside-down-direction-of-travel)
 explains. `upright=True` does not help here: it turns a whole label, and this
 one winds around.
+
+Both panels use Cartesian axes with the curves expressed as `x, y` pairs.
+For a polar plot, pass angles in radians and radii directly. For example,
+this draws the top half of a circle from right to left and turns the
+label upright.
+
+```python
+import matplotlib.pyplot as plt
+import numpy as np
+from curved_text import curved_text
+
+fig, ax = plt.subplots(subplot_kw={"projection": "polar"})
+theta = np.linspace(0, np.pi, 200)
+radius = np.ones_like(theta)
+ax.set_ylim(0, 1.5)
+ax.plot(theta, radius)
+curved_text(ax, theta, radius, "upper arc", upright=True, offset=8)
+plt.show()
+```
 
 ![In (a), a circle with 'its circumference is 2πr' upright above it and 'and its area is πr²' upright below it. In (b), the sentence 'an Archimedean spiral, r = aθ, keeps the same distance between its turns, so a long sentence can wind out from its center at an even spacing' winds outward along a spiral, upside down where the spiral runs from right to left.](https://raw.githubusercontent.com/thiebes/curved-text/main/examples/images/22_circle_spiral.png)
 
@@ -505,16 +532,18 @@ the labels upright if a contouring routine returns a path the other way.
 
 ## Running the scripts
 
-Running the scripts needs a clone of the repository. Install the package with
-the `examples` extra, then regenerate every figure into
+From the root of a repository clone, install the `examples` extra and
+run the generator. It writes the figures it can render into
 [images/](https://github.com/thiebes/curved-text/tree/main/examples/images):
 
 ```bash
-pip install -e ".[examples]"
+python -m pip install -e ".[examples]"
 python examples/generate_all.py
 ```
 
-To run one script on its own:
+Check the printed filenames. A skipped script leaves any old file in
+place. A complete run currently writes 27 PNGs and one animated GIF.
+To run one script, use the same environment.
 
 ```bash
 python examples/example_02_sine_hello.py

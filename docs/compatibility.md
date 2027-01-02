@@ -55,11 +55,17 @@ together on Python 3.9, and Python 3.13 on Windows and macOS.
 Upstream end of support triggers a review. Before raising a minimum or
 retiring a platform, obtain maintainer approval and announce the change
 in the changelog at least one minor release in advance. Name the last
-supported release series and explain how to upgrade. Support drops take
-effect only in a minor or major release. Update package metadata, CI and
-documentation together. If an upstream change breaks an installation,
-document the affected versions and a workaround or last working combination
-in the changelog.
+supported release series and explain how to upgrade.
+
+If a security vulnerability or upstream incompatibility makes advance
+notice impractical, the maintainer may approve a shorter notice period.
+Document the reason, affected versions and migration path in the changelog.
+Even with shorter notice, support drops take effect only in a minor or major
+release.
+
+Update package metadata, CI and documentation together. If an upstream
+change breaks an installation, document the affected versions and a
+workaround or last working combination in the changelog.
 
 ## Reviewing changes
 

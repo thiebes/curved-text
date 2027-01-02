@@ -28,7 +28,9 @@ source_suffix = {".md": "markdown", ".rst": "restructuredtext"}
 myst_heading_anchors = 3
 
 html_theme = "furo"
-html_title = f"curved-text {version}"
+# Pages follows main, which already exposes the 1.0 API before the version bump.
+html_title = ("curved-text 1.0.0 (in development)" if release.startswith("0.")
+              else f"curved-text {version}")
 
 # Resolve the matplotlib and numpy cross-references used in the docstrings
 # (for example :class:`matplotlib.text.Text`) against their published docs.

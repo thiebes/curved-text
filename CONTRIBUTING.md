@@ -24,7 +24,7 @@ git clone https://github.com/thiebes/curved-text
 cd curved-text
 python -m venv .venv
 source .venv/bin/activate   # Windows: .venv\Scripts\activate (cmd) or .venv\Scripts\Activate.ps1 (PowerShell)
-pip install -e ".[test,examples]"
+python -m pip install -e ".[test,examples]"
 ```
 
 ## Design notes
@@ -63,11 +63,12 @@ pytest tests/test_core.py::test_anchor_shifts_label_along_curve
 pytest -k kern
 ```
 
-The tests live in [tests/test_core.py](tests/test_core.py). They cover the
-public API and the behavior behind it: placement (`pos`, `anchor`, `offset`,
-`valign`), mathtext, dates and other unit types, curves with gaps, kerning,
-usetex, the box casing, crowding, layout, picking, redraw stability, and error
-handling for bad input. Add to this file when you change behavior.
+[tests/test_api.py](tests/test_api.py) checks the public contract, including
+constructor parity, original text, property updates and failure cleanup.
+[tests/test_core.py](tests/test_core.py) covers placement, mathtext, dates
+and other units, gaps, kerning, usetex, the casing, crowding, layout,
+picking, redraws, exports and input validation. Add regression tests to
+the relevant file when you change behavior.
 
 [tests/test_examples.py](tests/test_examples.py) runs every figure script the
 gallery lists, so a change that breaks one fails there. A figure whose
@@ -120,14 +121,22 @@ gallery is up to date, or detect changes due solely to a dependency upgrade
 shared by both renders. Regenerate committed examples explicitly when needed,
 as described below.
 
-The usetex tests need a LaTeX installation and are skipped without one, so a
-run with no LaTeX can pass while testing less. Run `pytest -rs` to list every
-skipped test with its reason, and check that the usetex tests are not among
-them. To run them, install LaTeX and make sure `kpsewhich` is on your path;
-the `TEX_PACKAGES` variable in
-[.github/workflows/ci.yml](.github/workflows/ci.yml) names the Debian packages
-that the CI jobs install. The tests for fonts loaded through the preamble are
-also skipped when their font packages are missing.
+For the full Linux suite, install the packages listed in `TEX_PACKAGES` in
+[ci.yml](.github/workflows/ci.yml) and add `dvipng` for example 16. Use
+the full `cm-super` package. The minimal package can pass the initial
+checks but lacks some font sizes used by the literal-character tests.
+With the test and example extras installed, check the executables and
+fonts before running the suite.
+
+```bash
+python .github/scripts/check_tex.py --full --gallery
+CURVED_TEXT_GALLERY_COMPLETE=1 python -m pytest -q -rs
+```
+
+Inspect the skip summary. Missing TeX tools or preamble fonts can cause
+skips. The environment variable makes a missing gallery output fail the
+test. See the [LaTeX guide](docs/usetex.md#requirements) for the subset
+needed to draw a curved label.
 
 ### Continuous integration
 
@@ -204,9 +213,25 @@ regenerate them so the gallery stays in sync:
 python examples/generate_all.py
 ```
 
-The committed figures were rendered with matplotlib 3.10.9. Any other version
-changes the pixels of every figure, so install `matplotlib==3.10.9` before you
-regenerate, and commit only the figures that your change affects.
+For comparison with the committed gallery, use `matplotlib==3.10.9` in a
+separate environment. Font selection, TeX, other dependencies and image
+encoding can still change the files. A byte difference alone does not tell
+you whether any pixels changed.
+
+To inspect a new render without overwriting tracked files, use a fresh
+output directory. Run these commands from the repository root.
+
+```bash
+mkdir ../gallery-review
+python tests/gallery_base.py . ../gallery-review
+```
+
+Check `../gallery-review/manifest.json` for an output file for every script.
+The helper records skips and errors in the manifest, so a successful exit
+alone is insufficient. Compare each output with its counterpart under
+`examples/images/`, including the frames and timing of the animation.
+Check the script, caption and alt text against the figure. Explain any
+intentional differences and commit only the affected assets.
 
 Regenerating needs the `examples` extra (seaborn and pandas) for the one
 integration figure. It needs a LaTeX installation with `dvipng` for the usetex
@@ -219,8 +244,8 @@ still regenerate.
 To add a figure:
 
 1. Write `examples/example_NN_name.py` with a `make(images_dir)` function that
-   saves the figure into `images_dir` as `NN_name.png` (the module name without
-   `example_`) and returns that path, or returns `None` when an optional
+   saves the figure into `images_dir` as `NN_name.png` (or `NN_name.gif` for
+   an animation) and returns that path, or returns `None` when an optional
    requirement is missing. Use the next free number `NN`. Take the colors, the
    figure size, and the save call from `examples/_style.py`, so that the figure
    follows the gallery's house style (see the House style section of
@@ -231,10 +256,10 @@ To add a figure:
 4. Add an entry to [examples/README.md](examples/README.md): a `###` heading in
    one of the `##` groups, a short paragraph, the image, and a link to the
    script. The image's alt text says what the figure shows and gives the values
-   that appear only inside the image. Image and script links are absolute
-   (`https://raw.githubusercontent.com/thiebes/curved-text/main/examples/images/...`),
-   so an image shows on the documentation site only after the pull request is
-   merged.
+   that appear only inside the image. Use absolute links under
+   `https://raw.githubusercontent.com/thiebes/curved-text/main/examples/images/`
+   for images and `https://github.com/thiebes/curved-text/blob/main/examples/`
+   for scripts. Check new assets locally before merging.
 
 ## Building the documentation
 
@@ -243,12 +268,15 @@ the docs dependencies and build the HTML locally with the flags that CI uses,
 so that a warning fails the build on your machine too:
 
 ```bash
-pip install -e ".[docs]"
+python -m pip install -e ".[docs]"
 sphinx-build -W --keep-going -b html docs docs/_build/html
 ```
 
-Open `docs/_build/html/index.html` to preview. The same build is published to
-GitHub Pages on every push to `main`.
+Open `docs/_build/html/index.html` to preview. Check the rendered API
+reference, run the edited examples and follow links to changed sections.
+For absolute links to the project site, check the corresponding local HTML
+page and section anchor. The live site still shows the previous version
+until the Pages workflow deploys the changes from `main`.
 
 ## Dependencies and workflows
 
@@ -288,21 +316,26 @@ in `ci.yml`.
 
 ## Releasing
 
-Before releasing 1.0.0, record the maintainer's explicit approval of the
-[compatibility policy](docs/compatibility.md) in
-[#107](https://github.com/thiebes/curved-text/issues/107) or its pull request.
+For 1.0.0, follow the [release checklist](https://github.com/thiebes/curved-text/issues/108).
+The maintainer [approved the compatibility policy](https://github.com/thiebes/curved-text/pull/112#issuecomment-8297319345)
+in #112. Obtain separate maintainer approval to cut the release.
+In the 1.0.0 release pull request, remove the temporary development notice
+from the README, describe the clone as an option for development, and
+restore the version-based site title in `docs/conf.py`.
 
 The maintainer makes releases. Open a release pull request that:
 
 - Updates `version` in `pyproject.toml`.
-- Updates `version` and `date-released` in `CITATION.cff`.
+- Updates `version` and `date-released` in `CITATION.cff` with the release
+  version and actual release date. Keep the concept DOI unchanged.
 - Renames the `## Unreleased` heading in [CHANGELOG.md](CHANGELOG.md) to
   exactly `## X.Y.Z`. The workflow finds the release notes by that line, so
   a date in the heading gives empty notes.
 - Checks that the author names and order match in `CITATION.cff`,
   `.zenodo.json` (creators), and `pyproject.toml` (authors). Update them
   together when authorship changes, using the authors' agreed citation names
-  and ORCIDs where the metadata format supports them. Update the contributor
+  and ORCIDs where the metadata format supports them. Preserve the
+  [authorship order](AUTHORSHIP.md#authorship-order). Update the contributor
   acknowledgments as appropriate. Follow the [authorship policy](AUTHORSHIP.md)
   and obtain the contributor's consent before adding them as an author.
   Use name-only entries for `authors` in `pyproject.toml` so the generated

@@ -55,9 +55,9 @@ Each rule states a constraint and the reason for it.
   the curve as given and the label never overruns an end it did not overrun
   before.
 - **Keep the parts out of the axes.** The axes holds only the label, so it
-  never draws or measures a segment or the casing on its own. Measuring a
-  segment would run LaTeX once per character under usetex, and an unclipped
-  label would stretch a tight bounding box to the segments' unused position at
+  never draws or measures a segment or the casing on its own. Measuring
+  segments independently could trigger unnecessary TeX work and extend an
+  unclipped label's tight bounding box to the segments' unused position at
   the display origin. The container's `get_window_extent` reports the label.
 - **Keep one zorder for the whole label.** The label draws its casing and then
   its glyphs inside its own `draw`, at its own zorder. The parts have none.
@@ -78,10 +78,11 @@ Each rule states a constraint and the reason for it.
   just made (`_draw_at`). A measurement with another renderer, for
   `get_window_extent` or picking, keeps a placement of its own and cannot
   change where the segments draw.
-- **Pass extra keyword arguments to every glyph and math run.** They set the
-  font and the usetex setting each segment builds its outline from. The one
-  exception is `transform`, which each segment replaces with `IdentityTransform()`,
-  because segments draw in display pixels and a data transform would move them.
+- **Keep the container and segments in their own coordinate systems.** Pass
+  the font and usetex settings to each segment at construction. Keep
+  `visible` and `rasterized` on the label. Discard a supplied `transform`
+  before creating the parts. The label reports `axes.transData`, while
+  segments use `IdentityTransform()` to draw in display pixels.
 - **Test with the Agg backend and measure the drawn outline.** Tests force a
   draw and read placement from `seg._placed_path(renderer, place)` with the
   place the label gave the segment, through the helpers `_place_of`, `_path`,
@@ -217,8 +218,15 @@ All code lives in `src/curved_text/_core.py`.
   segments and returns a `_Placement`, and its `draw` draws the casing and then
   each segment at its place. The list is named `_segments`, since elements are
   characters and runs alike.
-  A `language` range counts characters across these runs, including math
-  delimiters and counting an escaped dollar sign in plain text once. Each
+  The container holds the original string, while the segments hold the
+  parsed text and their own fonts. Changing the container's text or font
+  alone would leave the segments and their measurements stale. The label
+  therefore rejects those setters after construction and checks bulk updates
+  before applying them. The [public API contract](api.md#public-api-contract)
+  lists the supported changes.
+- When math parsing is on, a `language` range counts characters across
+  runs, including math delimiters and counting an escaped dollar sign in
+  plain text once. With parsing off, it indexes the original string. Each
   plain glyph takes the last language assigned at its position. A pair that
   spans a boundary passes both languages at their positions in the pair, so
   matplotlib decides where a language change breaks kerning.
@@ -818,8 +826,10 @@ plain-text runs, and the last puts the `valign` lines on the drawn font.
   `TexManager` writes the LaTeX preamble (the LaTeX setup commands that come
   before the text) from: the user's preamble, `font.family`, and each family's
   font list, such as `font.serif`, from which it picks the font package. A
-  change to any of them typesets the run again. A glyph's outline and width come
-  from the same pass, so a redraw after the change cannot mix two fonts. Keying
+  change to any of them selects a different cache key. For a paired plain
+  run, each glyph's outline and width come from the same pass. Other text
+  can retain old measurements, as described in the
+  [preamble guide](usetex.md#the-preamble-and-the-order-of-setup). Keying
   on `TexManager.get_basefile`, which hashes the whole LaTeX job, was rejected.
   It rebuilds the job's source on every call, about 150 microseconds on
   matplotlib 3.10 and 3.11, and a draw reads every glyph's run, which tripled
@@ -932,8 +942,9 @@ The label draws its parts itself, so its own properties decide what is drawn.
 A hidden label is not placed, draws nothing, and has an empty extent, as
 matplotlib's own hidden text takes no room. `clip_on`, the clip box, and the
 clip path apply to the glyphs and the casing as they are at each draw, so an
-unclipped label keeps its casing outside the axes. Color, alpha, URL, snap,
-sketch parameters, and path effects reach the glyphs the same way; `set_gid`
+unclipped label keeps its casing outside the axes. URL, snap and sketch
+parameters also reach both. The glyphs take the label's color, alpha and
+path effects, while the casing retains its own color and alpha. `set_gid`
 gives the glyphs `gid-0`, `gid-1`, and so on. A rasterized label rasterizes as
 one piece, because the parts draw inside the label's own `draw`. Picking tests
 the mouse against the box of each placed glyph (`contains`), as matplotlib's
@@ -999,6 +1010,11 @@ Each bullet states an invariant that tests pin and names one or two of them in
   `test_plain_glyphs_are_kerned_as_matplotlib_lays_out_text`,
   `test_kern_is_zero_where_no_plain_pair_is_kerned`,
   `test_usetex_plain_glyphs_are_kerned_as_tex_sets_them`.
+- Cold plain runs at a common size can share a LaTeX job across axes.
+  `test_usetex_batches_cold_runs_across_axes` and
+  `test_usetex_batch_matches_individual_layouts` check batching and fidelity.
+  `test_usetex_run_prefetch_skips_custom_preamble` and
+  `test_usetex_prefetch_reuses_existing_standalone_dvi` cover the exceptions.
 - A plain run is typeset in one LaTeX pass with one item per character, and a
   run that cannot be paired falls back to one character at a time:
   `test_usetex_plain_run_is_typeset_in_one_latex_pass`,

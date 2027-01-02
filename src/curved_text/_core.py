@@ -1985,8 +1985,8 @@ class CurvedText(mtext.Text):
     ``$...$`` run as one math run. The label follows the curve through figure
     layout, resizing, and interactive panning and zooming, because its layout is
     computed again on every draw. Use :func:`curved_text` to add a label in one
-    call. This class takes the axes after ``x, y, text``, as
-    :class:`matplotlib.text.Text` does, where :func:`curved_text` takes it first.
+    call. The class takes the axes fourth, ``CurvedText(x, y, text, ax)``.
+    The function takes it first, ``curved_text(ax, x, y, text)``.
 
     Parameters
     ----------
@@ -2015,7 +2015,7 @@ class CurvedText(mtext.Text):
     anchor : {"start", "center", "end"}, default "center"
         Which part of the label sits at ``pos``.
     offset : float, default 0.0
-        Distance from the curve, perpendicular to it, in points (1/72 inch).
+        Finite distance perpendicular to the curve, in points (1/72 inch).
         Positive is to the left of the direction of travel, which is above a
         curve that runs from left to right. On a label turned over by
         ``upright``, positive is toward the tops of the letters. The label is
@@ -2027,10 +2027,11 @@ class CurvedText(mtext.Text):
     box : bool, str, or dict, default False
         A casing drawn behind the label to clear the lines it crosses: a band
         that follows the curve at the label's height, under the glyphs. ``True``
-        draws a white band; a color string sets its color; a dict accepts
+        draws a white band. A color string sets its color. A dict accepts
         ``color``, ``pad`` (band height relative to the tallest glyph, default
-        ``1.1``), and ``alpha``. The band has rounded ends, so it extends about
-        half its height past the first and last glyph. For a lighter casing
+        ``1.1``), and ``alpha``. An empty dict disables the band. The band has
+        rounded ends, so it extends about half its height past the first
+        and last glyph. For a lighter casing
         around each glyph (a halo), pass a white ``withStroke`` through
         ``path_effects``. A wide stroke merges adjacent glyphs, so ``box`` gives
         solid coverage under plain text.
@@ -2137,10 +2138,11 @@ class CurvedText(mtext.Text):
         every glyph: ``ha``, ``va``, ``rotation_mode``, ``wrap``, ``bbox``,
         ``linespacing``, ``multialignment``, ``transform_rotates_text``, and
         ``backgroundcolor``.
-        ``antialiased`` is accepted and has no effect. ``label=`` adds no
-        legend entry, and ``legend()`` warns once that it has no handle for the
-        label. ``transform`` is replaced, because glyphs are drawn in display
-        pixels. A ``gid`` of
+        Where matplotlib accepts ``antialiased``, it has no effect on the
+        outlines. A ``label`` keyword supplies no legend handle, and
+        ``legend()`` may warn about the missing handler.
+        The constructor ignores ``transform`` and uses ``axes.transData``.
+        A ``gid`` of
         ``"lab"`` becomes ``"lab-0"``, ``"lab-1"``, and so on, numbered in
         order along the label, one number for each character and one for each
         math run (a space takes a number and draws nothing), so a saved SVG
@@ -2150,8 +2152,9 @@ class CurvedText(mtext.Text):
         use ``pos`` and ``anchor`` instead. Use ``box`` for a background.
         An unknown property raises ``AttributeError``.
 
-        ``parse_math=False`` treats dollar signs literally (the default comes
-        from the ``text.parse_math`` rcParam, a matplotlib runtime setting).
+        ``parse_math=False`` treats dollar signs literally. The default comes
+        from ``text.parse_math`` where that rcParam exists and is ``True``
+        on older matplotlib versions.
         ``clip_on`` (default ``True``) clips the label at the edge of the axes;
         ``clip_on=False`` lets it extend beyond them.
 
@@ -2163,7 +2166,10 @@ class CurvedText(mtext.Text):
         - ``x`` and ``y`` are not 1-D arrays of equal length with at least two
           points.
         - ``x`` and ``y`` have no two consecutive finite points.
-        - ``pos`` or ``offset`` is not finite.
+        - ``pos`` or ``offset`` is not finite, or ``offset`` is an invalid
+          numeric string.
+        - A plain-text ``language`` range falls outside the parsed label on
+          matplotlib 3.11 or later with usetex off.
         - ``anchor``, ``valign``, or ``crowding`` is not one of the listed
           values.
         - A ``box`` dict has a key other than ``color``, ``pad``, and ``alpha``.
@@ -2172,7 +2178,8 @@ class CurvedText(mtext.Text):
         - ``min_radius`` or ``smooth`` is a string other than ``"auto"``, or is
           negative, infinite, or NaN.
     TypeError
-        If ``text`` is not a string, ``pos`` is not a number, ``upright`` is
+        If ``text`` is not a string, ``pos`` is not a number, ``offset`` has
+        a type that cannot be converted to float, ``upright`` is
         not a bool (``1`` and ``0`` are not accepted), ``min_radius`` or
         ``smooth`` is not ``None``, ``"auto"``, or a number (a bool is not
         accepted), or ``axes`` is a 3D axes.
@@ -2203,19 +2210,20 @@ class CurvedText(mtext.Text):
     axis without units takes them from the curve. Category strings
     not yet on an axis are added to it, as ticks.
 
-    A label that overruns either end of the curve, or of the stretch it follows
-    on a curve with gaps, is not clipped. The glyphs beyond the end are placed on
-    a straight extension of the end tangent, over a gap if there is one, and the
-    label never continues onto another stretch. To run a label along scattered
-    points or a curve with gaps, pass a smooth curve that follows their overall
+    At either end of a stretch, the remaining glyphs follow a straight
+    extension of the end tangent, even across a gap. The label never
+    continues onto another stretch. Axes clipping still applies unless
+    ``clip_on=False``. To run a label along scattered points or a curve
+    with gaps, pass a smooth curve that follows their overall
     shape, such as a fit. The label never draws the curve it follows.
 
     **Mathtext.** Each ``$...$`` run is laid out by matplotlib's mathtext
     engine. Every glyph outline and every bar, such as a fraction bar, is mapped
     onto the curve by arc length. The run sits on the same baseline as the
-    surrounding plain glyphs. Fractions, radicals, and large brackets stay
-    joined, because the label rides a path whose radius is at least 1.5 times
-    the height of its ink on the inside of a bend (``min_radius``). Where the
+    surrounding plain glyphs. To keep fractions, radicals and large brackets
+    joined, the default ``min_radius="auto"`` uses 1.5 times the height of the
+    ink on the inside of a bend. See ``min_radius`` for the limits of this
+    rule on narrow hairpins and jagged curves. Where the
     path bends toward the expression, its inside edge is squeezed along the
     curve, to a third of its natural length at the tightest bend the path
     allows. A curve that bends more tightly is rounded: the label leaves it to
@@ -2223,9 +2231,10 @@ class CurvedText(mtext.Text):
 
     **LaTeX typesetting (usetex).** When ``text.usetex`` is set or
     ``usetex=True`` is passed, LaTeX (a typesetting system) typesets the label,
-    so it matches the other usetex text of the figure. ``curved_text`` requires
-    ``latex``, as for any matplotlib usetex figure. matplotlib's own usetex
-    text, such as tick labels, also needs ``dvipng``. The usetex setting is
+    so it matches the other usetex text of the figure. Curved labels use
+    the outlines from LaTeX's DVI file. Depending on the backend and
+    matplotlib version, ordinary usetex text such as tick labels may also
+    need ``dvipng``. The usetex setting is
     fixed when the label is created. Set the LaTeX preamble, font family, and
     font lists before the figure is first drawn. Math runs are passed to LaTeX
     as written, so they can run TeX commands, including ones that read local
@@ -2242,11 +2251,11 @@ class CurvedText(mtext.Text):
 
     **Limits.**
 
-    - Vector output: in PDF, SVG, PostScript, and EPS output, each character is
-      drawn as an outline path, not as text. The label cannot be selected,
-      searched, or edited as text, and each character is a separate shape. In PNG
-      output the label looks as it does on screen.
-    - Axes: Cartesian and polar axes work. On polar axes the angle runs
+    - Vector output: curved labels use outline paths by default in PDF,
+      SVG, PostScript and EPS. You cannot select, search or edit the label
+      as text. On supporting backends, ``rasterized=True`` rasterizes the
+      whole label, including its casing.
+    - Axes: Cartesian and polar axes work. On default polar axes the angle runs
       counterclockwise, so a curve from angle 0 to π runs right to left over
       the top and its label reads upside down unless ``upright`` is set. A 3D axes
       raises ``TypeError``.
@@ -2263,7 +2272,8 @@ class CurvedText(mtext.Text):
       and the placement arguments are fixed when the label is made: remove the
       label and make a new one to change them.
     - Lifecycle: ``label.remove()`` removes the label. ``ax.clear()`` removes it
-      with the other artists. A figure that holds a label can be pickled.
+      with the other artists. Figure pickling is supported within the same
+      software versions.
       ``legend(loc="best")`` avoids the label from matplotlib 3.9.
     - ``pos``: ``pos`` is a fraction of the curve you pass in, including any
       part outside the axes limits: pass the visible piece of the curve. A value
@@ -2272,19 +2282,18 @@ class CurvedText(mtext.Text):
       to see an anchor outside the axes.
     - Axis limits: the label does not change the data limits. Plot the curve
       first, or set the limits yourself.
-    - Cost: the time of a draw grows with the number of characters and the
-      number of curve points, and is paid on every redraw. If interactive pan and
-      zoom feels slow, pass fewer points: decimate or smooth the curve. Dozens
-      of labels draw in well under a second.
+    - Cost: each redraw recomputes placement. Fewer curve points can help
+      interactive pan and zoom. With usetex, the first draw can batch new
+      plain runs at a common size across labels. Redraws can reuse cached
+      runs.
     - Text: one line. A newline in the string is not a line break.
 
-    **After creation.** :func:`curved_text` and :class:`CurvedText` take the
-    same arguments and make the same artist. Keep the returned object to hide it
-    (``set_visible``), restack it (``set_zorder``), change its clipping, or
-    remove it (``remove()``). ``get_text()`` returns the original string,
-    including math delimiters and escapes. Text, font and positioning setters
-    (including aliases and bulk updates) raise ``ValueError`` after creation.
-    To change them or the curve, remove the label and make a new one.
+    **Reading and updating a label.** ``get_text()`` returns the original
+    string, including math delimiters and escapes. Use ``set_color()`` to
+    recolor the glyphs. The casing retains the color specified by ``box``.
+    A call to ``set()`` or ``update()`` that includes a fixed Text property
+    raises ``ValueError`` before applying other properties. This also applies
+    to aliases. ``update_from()`` raises ``ValueError`` after construction.
     """
 
     def __init__(self, x: ArrayLike | Sequence[Any], y: ArrayLike | Sequence[Any],
@@ -3283,11 +3292,10 @@ def curved_text(ax: Axes, x: ArrayLike | Sequence[Any],
                 **kwargs: Any) -> CurvedText:
     """Draw ``text`` along the curve ``(x, y)`` on ``ax`` and return the artist.
 
-    A short form of :class:`CurvedText`, with the same arguments and the same
-    result. The axes is the first argument here, as in matplotlib's other
-    axes-first helper functions. :class:`CurvedText` takes it after
-    ``x, y, text``, as :class:`matplotlib.text.Text` does. Passing the axes last
-    to this function raises ``AttributeError``.
+    This function takes the axes first, ``curved_text(ax, x, y, text)``.
+    The equivalent class call is ``CurvedText(x, y, text, ax)``. Calling
+    the function as ``curved_text(x, y, text, ax)`` raises ``TypeError``
+    because the fourth argument must be a string.
 
     Parameters
     ----------
@@ -3305,8 +3313,8 @@ def curved_text(ax: Axes, x: ArrayLike | Sequence[Any],
     offset : float, default 0.0
         Distance from the curve, perpendicular to it, in points (1/72 inch).
     box : bool, str, or dict, default False
-        A band behind the label that clears the lines it crosses: ``True`` for
-        white, a color string, or a dict with ``color``, ``pad``, and ``alpha``.
+        A band behind the label. Use ``True`` for white, a color string, or a
+        dict with ``color``, ``pad`` or ``alpha``. An empty dict disables the band.
     crowding : {"none", "curvature"}, default "none"
         ``"curvature"`` adds spacing between characters on tight bends.
     valign : {"center", "baseline", "ascender", "descender"}, default "center"
@@ -3316,17 +3324,16 @@ def curved_text(ax: Axes, x: ArrayLike | Sequence[Any],
         :class:`CurvedText` describes the rule.
     min_radius : {"auto"}, None, or float, default "auto"
         The least radius, in points, of the path the label rides.
-        ``"auto"`` rounds a bend tighter than the label's ink; ``None`` turns
-        the rounding off. :class:`CurvedText` describes the rule.
+        ``"auto"`` rounds tight bends according to the label's ink height.
+        ``None`` or zero turns rounding off. :class:`CurvedText` describes the rule.
     smooth : {"auto"}, None, or float, default None
         The width, in points, over which the path the label rides is smoothed.
-        ``"auto"`` smooths where the path wiggles under the label; ``None``
-        leaves the path as it is. :class:`CurvedText` describes the rule.
+        ``"auto"`` smooths where the path wiggles under the label.
+        ``None`` or zero turns smoothing off. :class:`CurvedText` describes the rule.
     **kwargs
-        :class:`~matplotlib.text.Text` properties applied to every glyph and
-        math run, such as ``color``, ``fontsize``, ``alpha``, and
-        ``path_effects``. :class:`CurvedText` lists the properties that have no
-        effect.
+        :class:`~matplotlib.text.Text` properties such as ``color``, ``fontsize``,
+        ``alpha`` and ``path_effects``. See :class:`CurvedText` for properties
+        that apply to the whole label, have no effect or are rejected.
 
     Returns
     -------

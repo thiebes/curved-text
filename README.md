@@ -17,21 +17,38 @@ the curve through layout changes, resizing, and interactive panning or zooming.
 
 ## Install
 
-```bash
-pip install curved-text
-```
+**This guide describes the upcoming 1.0.0 API.** The current PyPI release
+handles label text and updates differently. See the
+[0.9.3 README](https://github.com/thiebes/curved-text/blob/v0.9.3/README.md) and
+[migration guide](https://thiebes.github.io/curved-text/api.html#migration-from-09x).
 
-Requires Python 3.9 or later, matplotlib 3.5 or later, and numpy 1.20 or later.
-seaborn and pandas are optional.
-
-To work from a clone, install it in editable mode:
+To install the latest release from PyPI, run
 
 ```bash
-pip install -e .
+python -m pip install curved-text
 ```
 
-The Gallery scripts need the extra dependencies. From a clone, run
-`pip install -e ".[examples]"`.
+On Linux, Windows and macOS, use mutually compatible versions of Python
+(3.9 or later), Matplotlib (3.5 or later) and NumPy (1.20 or later).
+The [compatibility policy](https://thiebes.github.io/curved-text/compatibility.html#supported-installations)
+lists the combinations tested in CI. Ordinary labels and mathtext work
+without a TeX installation.
+
+To use the API documented here, install the development version from
+`main` in a fresh virtual environment. From an existing clone of `main`,
+run just the last command.
+
+```bash
+git clone --branch main https://github.com/thiebes/curved-text.git
+cd curved-text
+python -m pip install -e .
+```
+
+For the seaborn and pandas example, install the extras with
+`python -m pip install -e ".[examples]"` from the clone or
+`python -m pip install "curved-text[examples]"` for the PyPI release. See
+[Running the scripts](https://thiebes.github.io/curved-text/gallery.html#running-the-scripts)
+for the sample data and LaTeX requirements.
 
 ## Usage
 
@@ -61,10 +78,15 @@ Every parameter: [application programming interface (API) reference](https://thi
 Known limits (3D axes, text in vector files, and what cannot change after
 creation) are listed under [Limits](#limits).
 
+The shorter examples below reuse these imports. To try a different label,
+replace the `curved_text(...)` call above and keep the same axes and curve
+unless the example supplies its own.
+
 ### Choosing a curve
 
 - The curve `(x, y)` must be ordered along its length: each point comes after
-  the one before it. It needs at least two points.
+  the one before it. Supply two one-dimensional arrays of equal length
+  with at least two consecutive finite points after unit conversion.
 - The curve should be smooth relative to the text size: it should have no bend
   smaller than one character, or the glyphs overlap. Label a fitted or smoothed
   copy of the data and leave that copy unplotted. A polynomial fit
@@ -82,8 +104,8 @@ creation) are listed under [Limits](#limits).
 
 Five independent parameters control where the label sits:
 
-- `pos` sets where the label is anchored along the curve, as a fraction of the
-  curve's length. `0.0` is the start of the curve and `1.0` is its end. The
+- `pos` sets where the label is anchored, as a fraction of arc length measured
+  on screen. `0.0` is the start of the curve and `1.0` is its end. The
   default is `0.5`.
 - `anchor` sets which part of the label lands at `pos`: `"start"`, `"center"`,
   or `"end"`. The default is `"center"`.
@@ -111,9 +133,8 @@ section [Why a label reads upside down: direction of
 travel](https://thiebes.github.io/curved-text/gallery.html#why-a-label-reads-upside-down-direction-of-travel)
 shows the cases.
 
-If the label runs past either end of the curve, it is not cut off. The curve
-continues straight in the direction it had at that end, and the extra glyphs sit
-on that straight line.
+Beyond either end of the curve, the extra glyphs follow a straight extension
+of the end tangent. The axes can still [clip the label](#text-cut-off-at-the-axes-edge).
 
 ### Curves with gaps and log axes
 
@@ -178,19 +199,18 @@ from curved_text import CurvedText
 CurvedText(x, y, "along the curve", ax, pos=0.2, anchor="start", offset=4.0)
 ```
 
-The `CurvedText` class takes the axes after `x, y, text`, matching
-`matplotlib.text.Text`. The `curved_text` function takes it first, matching
-matplotlib's axes-first helper functions. Passing the axes last to `curved_text`
-raises `AttributeError`.
+The function takes the axes first, `curved_text(ax, x, y, text)`. The
+class takes it fourth, `CurvedText(x, y, text, ax)`. Calling the function
+as `curved_text(x, y, text, ax)` raises `TypeError` because the fourth
+argument must be a string.
 
 Extra keyword arguments are `Text` properties, such as `color`, `alpha`,
 `fontsize`, `fontfamily`, and `path_effects`. The font ones apply to every glyph
-when the label is made. The color, alpha, and path effects belong to the label
-and pass to its glyphs at every draw, so they can change after construction; the
-`box` casing keeps its own color and alpha. Properties that
-describe one text box, such as `ha`, `va`, `bbox`, and `wrap`, have no effect,
-and `transform` is replaced. `rotation` raises `ValueError`, because the curve
-sets each glyph's angle. A `gid` of `"lab"` becomes `"lab-0"`, `"lab-1"`, and
+when the label is made. Color, alpha and path effects pass to the glyphs on
+every draw. The `box` casing keeps its own color and alpha. Properties such as
+`ha`, `va`, `bbox` and `wrap` have no effect on the glyphs. The constructor
+ignores `transform` and rejects `rotation` and `position` with `ValueError`.
+Use `pos` and `anchor` for placement. A `gid` of `"lab"` becomes `"lab-0"`, `"lab-1"`, and
 so on, numbered in order along the label, one number for each character and
 each math run, so a saved SVG has each id once; select the parts by prefix,
 for example `[id^=lab-]`. The
@@ -217,8 +237,8 @@ The whole expression bends with the curve:
 
 ![A mathtext expression, E = square root of ((pc) squared + (mc squared) squared), as a label above an arch-shaped curve. The square-root bar and the superscripts bend with the curve and stay connected.](https://raw.githubusercontent.com/thiebes/curved-text/main/examples/images/10_mathtext.png)
 
-Fractions, radicals, and large brackets stay joined, because the label rides a
-path whose radius is at least 1.5 times the height of its ink on the inside of a
+The default `min_radius="auto"` helps keep fractions, radicals and large
+brackets joined. It uses 1.5 times the height of the ink on the inside of a
 bend. Where the path bends toward the expression, its inside edge is squeezed
 along the curve, to a third of its natural length at the tightest bend the path
 allows. A curve that bends more tightly is rounded: the label leaves it to ride
@@ -244,8 +264,8 @@ shows the symbols level with the words, with only the exponent raised.
 LaTeX (a typesetting system built on TeX) can typeset the label, so it matches
 the other usetex text in the figure. Set matplotlib's `text.usetex` rcParam (a
 matplotlib runtime setting), or pass `usetex=True` to `curved_text`.
-`curved_text` requires `latex`, as for any matplotlib usetex figure.
-matplotlib's own usetex text, such as tick labels, also needs `dvipng`.
+This requires a working LaTeX installation. For the gallery example, install
+`dvipng` as well. See the [TeX requirements](https://thiebes.github.io/curved-text/usetex.html#requirements).
 
 ```python
 curved_text(ax, x, y, r"yield 50% at $\sqrt{\bar{\sigma}_G}$", usetex=True)
@@ -267,13 +287,15 @@ other lines. A single fill covers plain text and mathtext alike:
 curved_text(ax, x, y, r"signal $s(t) = A\,e^{-t/\tau}$", box=True)
 ```
 
-`box` accepts `True`, a color string, or a dict with these keys:
+Use `box=True` for a white band, a color string for a different fill, or a
+dict to override one or more settings. `False` (the default) and an empty
+dict both turn the casing off.
 
 | Key | Meaning | Default |
 | ------- | ------------- | ------------- |
 | `color` | Fill color of the band | white |
 | `pad` | Band height, as a multiple of the tallest glyph's height | `1.1` |
-| `alpha` | Opacity of the band | opaque |
+| `alpha` | Opacity of the band | `None` (use the fill color's opacity) |
 
 In (b) below, the white casing hides the lines under the label. In (a), without
 `box`, the lines pass through the text.
@@ -342,7 +364,7 @@ curved_text(ax, x, y, r"flux $\sqrt{\frac{a^2+b^2}{c^2}}$ out",
 
 `"auto"` is the default. It takes 1.5 times the height of the label's ink on
 each side of the path. Pass a number to set the least radius in points for both
-sides, or `None` to turn the rounding off. A bend gentler than the ball is left
+sides, or `None` or zero to turn rounding off. A bend gentler than the ball is left
 exactly as it is, so a label on a gentle curve is unchanged.
 
 At a tight bend the label leaves the curve, by at most the least radius less the
@@ -364,16 +386,20 @@ rounding.
 A line of measured data wiggles at about the width of a letter, even after the
 data is averaged. Each letter is placed at its own point on the curve, so
 neighboring letters tilt by different amounts and step up and down. `smooth`
-smooths the path the label rides and leaves the line alone:
+smooths the path the label rides and leaves the line alone. Here is a
+reproducible example with a small ripple on a sine wave.
 
 ```python
-curved_text(ax, dates, prices, "Microsoft", offset=14, smooth="auto")
+samples = y + 0.04 * np.sin(45 * x)
+fig, ax = plt.subplots()
+ax.plot(x, samples)
+curved_text(ax, x, samples, "measured signal", offset=14, smooth="auto")
 ```
 
-`smooth` is `None` by default. A number is the width in points of arc length: a
-Gaussian of that standard deviation, corrected so that a smooth bend keeps its
-shape, and it smooths wherever the label is, so it rounds any bend narrower
-than the width. It is the choice for raw, unaveraged data. `"auto"` takes three
+`None` (the default) and zero turn smoothing off. A positive number sets
+the standard deviation of a Gaussian filter in points of arc length.
+The filter preserves broad bends and rounds bends narrower than its width.
+Use a numeric width for raw, unaveraged data. `"auto"` takes three
 quarters of an em and smooths only where the path wiggles under the label:
 where the chords across half an em, laid end to end along the label, turn one
 way and then the other at least twice. A curve that turns the same way all
@@ -411,19 +437,29 @@ shows the word on an arc for each value.
 
 ### Works with seaborn, pandas, and other matplotlib-backed libraries
 
-`curved_text` needs only a `matplotlib.axes.Axes`, so it works with any library
-that draws on matplotlib. seaborn's axes-level functions return an `Axes`, and
-its figure-level functions expose one through `.axes`. The pandas
-`DataFrame.plot` method returns an `Axes` as well. Pass that axes in directly.
-Here `df` is a long-form data frame with the columns `date`, `level`, and
-`series`:
+Pass the Matplotlib `Axes` that contains the line. Seaborn's
+`sns.lineplot()` returns it directly, and the pandas method
+`DataFrame.plot()` does so by default. If `grid` is the `FacetGrid` returned
+by `sns.relplot()`, select the relevant subplot from `grid.axes`. If
+`grid` is the `JointGrid` returned by `sns.jointplot()`, use
+`grid.ax_joint` for the central plot.
+
+Here each series has one observation per date, in date order, so the
+label follows the same points as the line.
 
 ```python
+import pandas as pd
 import seaborn as sns
 
-palette = {"NASDAQ Composite": "#003f7f", "S&P 500": "#b06306"}
-ax = sns.lineplot(data=df, x="date", y="level", hue="series",
-                  palette=palette, legend=False)
+df = pd.DataFrame({
+    "date": pd.date_range("2025-01-01", periods=12, freq="MS"),
+    "Series A": np.linspace(100, 145, 12),
+    "Series B": np.linspace(100, 113, 12),
+}).melt(id_vars="date", var_name="series", value_name="level")
+palette = {"Series A": "#003f7f", "Series B": "#b06306"}
+fig, ax = plt.subplots()
+sns.lineplot(data=df, x="date", y="level", hue="series",
+             palette=palette, legend=False, ax=ax)
 for name, line in df.groupby("series"):
     curved_text(ax, line["date"], line["level"], name, color=palette[name],
                 pos=0.6, anchor="center", offset=8.0)
@@ -437,58 +473,56 @@ on monthly data from tilting into each other.
 
 ## Limits
 
-`curved_text` and `CurvedText` take the same arguments and make the same
-artist. Keep the returned object to change the label after it is made. These
-setters act on what is drawn: `set_visible`, `set_zorder`, `set_animated`,
-`set_alpha`, `set_color`, `set_path_effects`, `set_gid`, `set_url`,
-`set_rasterized`, `set_snap`, `set_sketch_params`, and the clipping setters
-(`set_clip_on`, `set_clip_box`, `set_clip_path`). The text, the font, the
-curve, and the placement arguments (`pos`, `anchor`, `offset`, `valign`,
-`box`, `crowding`, `upright`, `min_radius`, and `smooth`) are fixed when the
-label is made. To change one, remove the label (`remove()`) and make a new
-one. Text, font, and positioning setters (including aliases and bulk updates)
-raise `ValueError` rather than silently changing only the container.
-`get_text()` returns the original string, including math delimiters and escapes.
-See the [API reference](https://thiebes.github.io/curved-text/api.html) for the
-full property inventory and migration guidance.
+Keep the returned artist to change its appearance. For example,
+`label.set_color("navy")` recolors the glyphs and leaves the casing alone.
+`label.get_text()` returns the original string, including delimiters and
+escapes. Text, font, curve, placement and casing are fixed at construction.
+Setters for fixed Text properties raise `ValueError`. To change them,
+call `label.remove()` and create a replacement. See the
+[public API contract](https://thiebes.github.io/curved-text/api.html#public-api-contract)
+for supported operations and migration examples.
 
-- **Vector output:** In Portable Document Format (PDF), Scalable Vector Graphics (SVG), PostScript, and Encapsulated PostScript (EPS) output, each character is
-  drawn as an outline path, not as text. The label cannot be selected, searched,
-  or edited as text, and each glyph is a separate shape. In PNG output the label
-  looks as it does on screen.
-- **Axes:** Cartesian and polar axes work. On polar axes the angle runs
-  counterclockwise, so a curve from angle 0 to π runs right to left over the top
-  and its label reads upside down unless `upright=True`. A 3D axes raises
-  `TypeError`.
-- **Animation:** `animated=True` and `ax.draw_artist(label)` work, so a label
+- **Output.** The supported backends include Agg (PNG), PDF, SVG and
+  PostScript (PS and EPS). In vector files, curved labels use outline paths
+  by default. The text cannot be searched, selected or edited as text.
+  `rasterized=True` rasterizes the label as a unit on supporting backends.
+- **Axes.** Cartesian and polar axes work. On a default polar axes, pass
+  angles in radians and radii as the two arrays. A constant-radius arc from
+  0 to π runs right to left over the top. Use `upright=True` to turn the
+  label over. Passing a 3D axes raises `TypeError`.
+- **Geometry.** Narrow hairpins and jagged data can still cause overlaps
+  with [automatic rounding](#labels-on-the-inside-of-a-tight-bend-min_radius).
+  [Smoothing](#labels-on-measured-data-smooth) can separate the label's
+  path from the plotted line. Check the result at the intended figure size.
+- **Animation.** `animated=True` and `ax.draw_artist(label)` work, so a label
   can be blitted. The label draws its casing and its glyphs itself, so a
   blitting loop that draws the label draws all of it.
-- **One artist:** The label is the only artist the axes holds: `ax.texts` lists
-  the label, not its characters. Its parts have no zorder of their own. The
+- **One artist.** Each label has one entry in `ax.texts`. Its parts have no
+  zorder of their own. The
   casing and then the glyphs draw at the label's zorder, so an artist between
   the label's zorder and the next one covers the whole label.
-- **Lifecycle:** `label.remove()` removes the label. `ax.clear()` removes it
-  with the other artists. A figure that holds a label can be pickled.
+- **Lifecycle.** `label.remove()` removes the label. `ax.clear()` removes it
+  with the other artists. Use the same software versions to unpickle a
+  saved figure.
   `legend(loc="best")` avoids the label from matplotlib 3.9.
 - **Axis limits:** The label does not change the data limits. Plot the curve
   first, or set the limits yourself.
-- **Text:** One line. A newline in the string is not a line break.
+- **Text.** Each label occupies one line. For multiple lines, create separate
+  labels with different offsets.
 - **Font features and language** apply to plain text outside usetex from
   matplotlib 3.11. For example, `fontfeatures=["-kern"]` turns off kerning.
   Each character has its own outline, so ligatures and contextual alternates
   that need neighboring characters do not apply. Feature subranges are
   unsupported.
-- **`pos`:** `pos` is a fraction of the curve you pass in, including any part
-  outside the axes limits: pass the visible piece of the curve. A value outside
+- **Placement.** `pos` includes the parts of the curve outside the axes
+  limits. To anchor within the view, pass just the visible stretch. A value outside
   0 to 1 places the anchor on the straight extension beyond an end; a value far
   outside can place it outside the figure. Use `clip_on=False` to see an anchor
   outside the axes.
-- **Cost:** The layout is recomputed on every draw; its cost grows with the
-  number of characters and curve points. If interactive pan and zoom feels
-  slow, pass fewer points: decimate or smooth the curve. With `usetex=True`,
-  the first draw of many distinct new labels can be much slower because LaTeX
-  starts separately for each uncached text run. Later draws reuse cached
-  typesetting. See
+- **Cost.** Each draw recomputes placement. If pan and zoom feel slow, try
+  fewer curve points. With `usetex=True`, several labels at the same font size
+  can share a LaTeX job for new plain text. Redraws can reuse cached runs
+  even when the curve moves. Math runs are typeset separately. See
   [LaTeX typesetting and caching](https://thiebes.github.io/curved-text/usetex.html#how-runs-are-typeset-and-cached).
 
 ## How it works

@@ -20,6 +20,7 @@ def check_installed():
     from packaging.requirements import Requirement
 
     matplotlib.use("Agg")
+    from matplotlib.patheffects import Normal
     import matplotlib.pyplot as plt
 
     import curved_text
@@ -48,10 +49,26 @@ def check_installed():
     extent = label.get_window_extent(fig.canvas.get_renderer())
     assert np.isfinite(extent.extents).all() and extent.width > 0 and extent.height > 0
     assert np.asarray(fig.canvas.buffer_rgba())[..., :3].min() < 128
+
+    # A pass-through path effect sees only label outlines, excluding the page.
+    # Normalize to axes coordinates since vector backends draw at 72 dpi.
+    bounds = []
+
+    class RecordGlyphs(Normal):
+        def draw_path(self, renderer, gc, tpath, affine, rgbFace=None):
+            bounds.append(tpath.get_extents(affine - ax.transAxes))
+            return super().draw_path(renderer, gc, tpath, affine, rgbFace)
+
+    label.set_path_effects([RecordGlyphs()])
     for fmt in ("png", "svg", "pdf", "ps", "eps"):
+        bounds.clear()
         out = io.BytesIO()
         fig.savefig(out, format=fmt)
         assert out.tell() > 0, fmt
+        # Five letters and one math run. The intervening space has no ink.
+        assert len(bounds) == 6, (fmt, bounds)
+        for box in bounds:
+            assert 0 < box.x0 < box.x1 < 1 and 0 < box.y0 < box.y1 < 1, (fmt, box)
     plt.close(fig)
     print(f"Verified {source} ({info['Version']}, {info['Author']})")
 

@@ -14,7 +14,16 @@ Set matplotlib's `text.usetex` rcParam (a matplotlib runtime setting), or pass
 `usetex=True` to `curved_text`:
 
 ```python
+import matplotlib.pyplot as plt
+import numpy as np
+from curved_text import curved_text
+
+x = np.linspace(0, 2 * np.pi, 400)
+y = np.sin(x)
+fig, ax = plt.subplots()
+ax.plot(x, y)
 curved_text(ax, x, y, r"yield 50% at $\sqrt{\bar{\sigma}_G}$", usetex=True)
+plt.show()
 ```
 
 The usetex setting is fixed when the label is created, as matplotlib fixes it
@@ -30,11 +39,24 @@ while math stays in the serif Computer Modern.
 
 ## Requirements
 
-`curved_text` requires `latex`, as for any matplotlib usetex figure.
-matplotlib's own usetex text, such as tick labels and axis labels, also needs
-`dvipng` (a program that converts LaTeX output to images). The figure above has
-usetex tick labels, so its script needs both programs. The library alone needs
-only `latex`.
+For curved labels, install `latex` and the fonts and packages needed by
+matplotlib's preamble. The library reads the glyph outlines from LaTeX's DVI
+file. On Debian or Ubuntu, `texlive-latex-extra` and `cm-super` provide
+`type1cm` and `type1ec`. Check that `latex` and `kpsewhich` are on your
+search path and that the two package lookups print file paths.
+
+```bash
+latex --version
+kpsewhich type1cm.sty
+kpsewhich type1ec.sty
+```
+
+Ordinary matplotlib text, such as the tick labels in the figure above,
+can require additional tools depending on the backend and matplotlib
+version. The [gallery script](https://github.com/thiebes/curved-text/blob/main/examples/example_16_usetex.py)
+checks for both `latex` and `dvipng` so it also works with Agg versions
+that use `dvipng` to render those ticks. Installing the Python `examples`
+extra does not install TeX or `dvipng`.
 
 ## Plain text and Greek letters
 
@@ -62,15 +84,21 @@ the layout passes that measure the label. A package loaded only during the
 library's own draws would measure and draw with different preambles. A package
 loaded globally would change your other usetex text.
 
-To print an upright Greek letter in plain text, declare it in your own
-preamble, one declaration per letter:
+To print an upright Greek letter in plain text, install the `upgreek`
+package and declare each letter in your preamble. Reuse the imports and
+curve from the first example, but create a fresh figure.
 
 ```python
+import matplotlib as mpl
+
 mpl.rcParams["text.latex.preamble"] = (
     r"\usepackage{upgreek}"
     r"\DeclareUnicodeCharacter{03BB}{\ensuremath{\uplambda}}"
 )
+fig, ax = plt.subplots()
+ax.plot(x, y)
 curved_text(ax, x, y, r"plain λ, math $\lambda$", usetex=True)
+plt.show()
 ```
 
 Set the LaTeX preamble and the font family and font lists before the figure is
@@ -98,11 +126,28 @@ happens when a run holds a character that TeX builds from several pieces, such
 as an accented letter in the default encoding. It also happens for a character
 that can print nothing, such as a soft hyphen.
 
-The first draw runs LaTeX once for each distinct plain run and math run, as
-matplotlib does for each usetex string. It runs up to twice more to measure the
-font's line heights. Later draws use caches. A figure with many short new
-labels therefore runs LaTeX many times on its first draw. A label that was
-drawn before, with the same text, size, and preamble, does not run LaTeX again.
+**First draw with an empty cache.** Starting LaTeX can take much longer
+than placing the glyphs. With the default empty user preamble, curved-text
+can batch uncached plain runs at a common font size across labels, even on
+different axes in one figure. For example, the three labels in the figure
+above can share a job for the plain text after each `$\tau$`. LaTeX handles
+math runs and font measurements separately. Different sizes and limits on
+batch size can also require more jobs.
+
+A nonempty `text.latex.preamble` keeps runs separate because commands in
+one run could affect another. If a batch fails, curved-text tries smaller
+groups and can retry a run on its own. It also reuses existing standalone
+DVI files. The per-character fallback described above still applies.
+
+**Redraws and new figures.** Each plain run has its own cache entry, keyed
+by text, size and font and preamble settings. You can reuse a run without
+recreating its original group of labels. A redraw still computes placement,
+but can use the in-memory layouts. After eviction, a saved DVI may avoid
+another LaTeX invocation.
+
+When timing a figure, report the first draw separately from redraws and
+say whether matplotlib's disk cache was empty. Restarting Python clears the
+in-memory cache but can leave the DVI files available.
 
 ## Vertical alignment (`valign`)
 

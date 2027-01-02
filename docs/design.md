@@ -825,8 +825,10 @@ plain-text runs, and the last puts the `valign` lines on the drawn font.
   `TexManager` writes the LaTeX preamble (the LaTeX setup commands that come
   before the text) from: the user's preamble, `font.family`, and each family's
   font list, such as `font.serif`, from which it picks the font package. A
-  change to any of them typesets the run again. A glyph's outline and width come
-  from the same pass, so a redraw after the change cannot mix two fonts. Keying
+  change to any of them selects a different cache key. For a paired plain
+  run, each glyph's outline and width come from the same pass. Other text
+  can retain old measurements, as described in the
+  [preamble guide](usetex.md#the-preamble-and-the-order-of-setup). Keying
   on `TexManager.get_basefile`, which hashes the whole LaTeX job, was rejected.
   It rebuilds the job's source on every call, about 150 microseconds on
   matplotlib 3.10 and 3.11, and a draw reads every glyph's run, which tripled
@@ -1006,6 +1008,11 @@ Each bullet states an invariant that tests pin and names one or two of them in
   `test_plain_glyphs_are_kerned_as_matplotlib_lays_out_text`,
   `test_kern_is_zero_where_no_plain_pair_is_kerned`,
   `test_usetex_plain_glyphs_are_kerned_as_tex_sets_them`.
+- Cold plain runs at a common size can share a LaTeX job across axes.
+  `test_usetex_batches_cold_runs_across_axes` and
+  `test_usetex_batch_matches_individual_layouts` check batching and fidelity.
+  `test_usetex_run_prefetch_skips_custom_preamble` and
+  `test_usetex_prefetch_reuses_existing_standalone_dvi` cover the exceptions.
 - A plain run is typeset in one LaTeX pass with one item per character, and a
   run that cannot be paired falls back to one character at a time:
   `test_usetex_plain_run_is_typeset_in_one_latex_pass`,

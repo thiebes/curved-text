@@ -244,8 +244,8 @@ shows the symbols level with the words, with only the exponent raised.
 LaTeX (a typesetting system built on TeX) can typeset the label, so it matches
 the other usetex text in the figure. Set matplotlib's `text.usetex` rcParam (a
 matplotlib runtime setting), or pass `usetex=True` to `curved_text`.
-`curved_text` requires `latex`, as for any matplotlib usetex figure.
-matplotlib's own usetex text, such as tick labels, also needs `dvipng`.
+This requires a working LaTeX installation. For the gallery example, install
+`dvipng` as well. See the [TeX requirements](https://thiebes.github.io/curved-text/usetex.html#requirements).
 
 ```python
 curved_text(ax, x, y, r"yield 50% at $\sqrt{\bar{\sigma}_G}$", usetex=True)
@@ -483,12 +483,10 @@ full property inventory and migration guidance.
   0 to 1 places the anchor on the straight extension beyond an end; a value far
   outside can place it outside the figure. Use `clip_on=False` to see an anchor
   outside the axes.
-- **Cost:** The layout is recomputed on every draw; its cost grows with the
-  number of characters and curve points. If interactive pan and zoom feels
-  slow, pass fewer points: decimate or smooth the curve. With `usetex=True`,
-  the first draw of many distinct new labels can be much slower because LaTeX
-  starts separately for each uncached text run. Later draws reuse cached
-  typesetting. See
+- **Cost.** Each draw recomputes placement. If pan and zoom feel slow, try
+  fewer curve points. With `usetex=True`, several labels at the same font size
+  can share a LaTeX job for new plain text. Redraws can reuse cached runs
+  even when the curve moves. Math runs are typeset separately. See
   [LaTeX typesetting and caching](https://thiebes.github.io/curved-text/usetex.html#how-runs-are-typeset-and-cached).
 
 ## How it works

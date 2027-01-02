@@ -2231,9 +2231,10 @@ class CurvedText(mtext.Text):
 
     **LaTeX typesetting (usetex).** When ``text.usetex`` is set or
     ``usetex=True`` is passed, LaTeX (a typesetting system) typesets the label,
-    so it matches the other usetex text of the figure. ``curved_text`` requires
-    ``latex``, as for any matplotlib usetex figure. matplotlib's own usetex
-    text, such as tick labels, also needs ``dvipng``. The usetex setting is
+    so it matches the other usetex text of the figure. Curved labels use
+    the outlines from LaTeX's DVI file. Depending on the backend and
+    matplotlib version, ordinary usetex text such as tick labels may also
+    need ``dvipng``. The usetex setting is
     fixed when the label is created. Set the LaTeX preamble, font family, and
     font lists before the figure is first drawn. Math runs are passed to LaTeX
     as written, so they can run TeX commands, including ones that read local
@@ -2281,10 +2282,10 @@ class CurvedText(mtext.Text):
       to see an anchor outside the axes.
     - Axis limits: the label does not change the data limits. Plot the curve
       first, or set the limits yourself.
-    - Cost: the time of a draw grows with the number of characters and the
-      number of curve points, and is paid on every redraw. If interactive pan and
-      zoom feels slow, pass fewer points: decimate or smooth the curve. Dozens
-      of labels draw in well under a second.
+    - Cost: each redraw recomputes placement. Fewer curve points can help
+      interactive pan and zoom. With usetex, the first draw can batch new
+      plain runs at a common size across labels. Redraws can reuse cached
+      runs.
     - Text: one line. A newline in the string is not a line break.
 
     **Reading and updating a label.** ``get_text()`` returns the original

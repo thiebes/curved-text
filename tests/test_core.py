@@ -2395,9 +2395,12 @@ def _check_label_export(tmp_path, fmt, monkeypatch):
                         gid="mixed")
     target = tmp_path / f"mixed label é.{fmt}"
     try:
-        # A transparent page contributes no background fill to PS or EPS.
-        fig.savefig(target, facecolor="none",
-                    metadata={"Creator": "curved-text export"})
+        # Keep the exported paths in the figure's coordinate system even if
+        # the user's matplotlibrc requests a different DPI or tight cropping.
+        with mpl.rc_context({"savefig.dpi": "figure", "savefig.bbox": None}):
+            # A transparent page contributes no background fill to PS or EPS.
+            fig.savefig(target, facecolor="none",
+                        metadata={"Creator": "curved-text export"})
         data = target.read_bytes()
         assert data.startswith(signature)
         assert b"curved-text export" in data
